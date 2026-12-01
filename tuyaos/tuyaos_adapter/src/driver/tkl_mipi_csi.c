@@ -38,8 +38,8 @@ typedef struct {
 
 static TKL_MUTEX_HANDLE        s_csi_lock;
 static bool                    s_initialized;
-static bool                    s_streaming;
-static bool                    s_ch_cancelled[TUYA_CAMERA_FRAME_CHANNEL_MAX];
+static volatile bool           s_streaming;
+static volatile bool           s_ch_cancelled[TUYA_CAMERA_FRAME_CHANNEL_MAX];
 static bool                    s_ch1_enabled;
 static TUYA_MEDIA_OUTPUT_CFG_T s_ch1_cfg;
 static TUYA_CAMERA_FRAME_CFG_T s_sensor_cfg;
@@ -120,12 +120,14 @@ static OPERATE_RET _csi_pull_one(TUYA_MEDIA_BUF_T **out, UINT32_T timeout_ms)
 
     uint32_t waited_ms = 0U;
     bool     got       = false;
+    bool     stopped   = false;
 
-    while (s_streaming && !s_ch_cancelled[TUYA_CAMERA_FRAME_CHANNEL_1]) {
+    while (true) {
         if (s_csi_lock != NULL) {
             tkl_mutex_lock(s_csi_lock);
         }
-        if (s_fb_dev != NULL && s_streaming) {
+        stopped = (!s_streaming || s_ch_cancelled[TUYA_CAMERA_FRAME_CHANNEL_1]);
+        if (!stopped && s_fb_dev != NULL) {
             memset(&wrap->map, 0, sizeof(wrap->map));
             dev_ioctl(s_fb_dev, FBIOGET_FBUFFER_INUSED, (int)&wrap->map);
             wrap->gen = s_stream_gen;
@@ -137,7 +139,7 @@ static OPERATE_RET _csi_pull_one(TUYA_MEDIA_BUF_T **out, UINT32_T timeout_ms)
             tkl_mutex_unlock(s_csi_lock);
         }
 
-        if (got) {
+        if (got || stopped) {
             break;
         }
         if (timeout_ms == 0U || waited_ms >= timeout_ms) {
@@ -150,7 +152,7 @@ static OPERATE_RET _csi_pull_one(TUYA_MEDIA_BUF_T **out, UINT32_T timeout_ms)
 
     if (!got) {
         tkl_system_free(wrap);
-        if (!s_streaming || s_ch_cancelled[TUYA_CAMERA_FRAME_CHANNEL_1]) {
+        if (stopped) {
             return OPRT_RESOURCE_NOT_READY;
         }
         return OPRT_TIMEOUT;
@@ -340,9 +342,10 @@ OPERATE_RET tkl_mipi_csi_start(VOID_T)
                 crop.x_offset = (int)(((src_w - (uint32_t)crop.width) / 2U) & ~1U);
                 crop.y_offset = (int)(((src_h - (uint32_t)crop.height) / 2U) & ~1U);
                 int crop_rc   = dev_ioctl(video_fd, VIDIOC_SET_DIS_CROP, (u32)&crop);
-                printf("[tkl_mipi_csi] dis crop src=%ux%u -> (%d,%d %dx%d) out=%ux%u rc=%d\n", (unsigned)src_w,
-                       (unsigned)src_h, crop.x_offset, crop.y_offset, crop.width, crop.height, (unsigned)out_w,
-                       (unsigned)out_h, crop_rc);
+                if (crop_rc != 0) {
+                    printf("[tkl_mipi_csi] VIDIOC_SET_DIS_CROP (%d,%d %dx%d) failed: %d\n", crop.x_offset,
+                           crop.y_offset, crop.width, crop.height, crop_rc);
+                }
             }
         }
     }
@@ -357,8 +360,6 @@ OPERATE_RET tkl_mipi_csi_start(VOID_T)
         _csi_emit_event(TUYA_CAMERA_EVENT_ERR_START);
         return OPRT_COM_ERROR;
     }
-
-    printf("[tkl_mipi_csi] started video0.2 + fb5 (%ux%u YUV420)\n", s_ch1_cfg.width, s_ch1_cfg.height);
 
     s_video_dev = video_fd;
     s_fb_dev    = fb_fd;
@@ -392,20 +393,25 @@ OPERATE_RET tkl_mipi_csi_stop(VOID_T)
         return OPRT_OK;
     }
 
-    if (s_push_running) {
-        s_push_running = false;
+    /* Stop streaming flags first under lock so _csi_pull_one exits within 1 ms
+     * instead of waiting out the full pull timeout before joining the push task. */
+    _csi_ensure_lock();
+    tkl_mutex_lock(s_csi_lock);
+    s_streaming    = false;
+    s_push_running = false;
+    s_stream_gen++;
+    tkl_mutex_unlock(s_csi_lock);
+
+    if (s_push_thread != NULL) {
         if (s_push_exit_sem != NULL) {
             (void)tkl_semaphore_wait(s_push_exit_sem, 2000U);
         }
-        if (s_push_thread != NULL) {
-            (void)tkl_thread_release(s_push_thread);
-            s_push_thread = NULL;
-        }
+        (void)tkl_thread_release(s_push_thread);
+        s_push_thread = NULL;
     }
 
-    _csi_ensure_lock();
     tkl_mutex_lock(s_csi_lock);
-    if (s_streaming || s_video_dev != NULL || s_fb_dev != NULL) {
+    if (s_video_dev != NULL || s_fb_dev != NULL) {
         _csi_stop_hardware_locked();
     }
     tkl_mutex_unlock(s_csi_lock);

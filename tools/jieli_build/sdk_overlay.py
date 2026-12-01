@@ -53,7 +53,7 @@ from .feature_map import (
 # Kconfiglib omits this bool when ENABLE_DISPLAY is off. When display is on,
 # write_config emits an explicit n for the visible default, so only an
 # explicitly disabled display permits this gate to be absent.
-OPTIONAL_ADAPTER_SOURCE_GATES = frozenset({"CONFIG_ENABLE_MIPI_DSI", "CONFIG_ENABLE_MIPI_CSI"})
+OPTIONAL_ADAPTER_SOURCE_GATES = frozenset({"CONFIG_ENABLE_MIPI_DSI", "CONFIG_ENABLE_MIPI_CSI", "CONFIG_ENABLE_DMA2D"})
 
 # SDK-root-relative sources that keep the vendor USB slave stack serviced while
 # the Tuya app runs. msd_upgrade.c owns go_mask_usb_updata() and user_setup.c

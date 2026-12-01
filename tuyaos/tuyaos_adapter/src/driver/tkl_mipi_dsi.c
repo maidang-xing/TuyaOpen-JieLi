@@ -10,6 +10,7 @@
 
 #include "tkl_mipi_dsi.h"
 #include "tkl_memory.h"
+#include "tkl_system.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -180,7 +181,6 @@ OPERATE_RET tkl_mipi_dsi_init(const TUYA_MIPI_BASE_CFG_T *base_cfg)
 
     dsi_dev_init(&s_mipi_dev);
     s_initialized = true;
-    printf("[tkl_mipi_dsi] init ok %ux%u lanes=%u freq=%uMHz\n", w, h, base_cfg->n_lanes, freq_mhz);
     return OPRT_OK;
 }
 
@@ -288,9 +288,21 @@ OPERATE_RET tkl_mipi_dsi_flush(tkl_mipi_dsi_flush_frame_t *frame)
     for (int retry = 0; retry < 2 && s_next_addr != 0U; retry++) {
         mipi_wait_fb_swap_finish(0);
     }
-    if (s_next_addr != 0U) {
-        /* Fallback in case ISR did not run within wait; cancel pending pointer cleanly. */
+
+    uint32_t irq_mask  = tkl_system_enter_critical();
+    bool     timed_out = (s_next_addr != 0U);
+    if (timed_out) {
+        /* ISR did not latch the pending buffer: cancel swap atomically while IRQs are masked. */
         s_next_addr = 0U;
+    }
+    tkl_system_exit_critical(irq_mask);
+
+    if (timed_out) {
+        /* Keep prev active because DMM is still scanning it; release the rejected frame. */
+        if (frame->free_cb != NULL && frame->buffer != prev.buffer) {
+            frame->free_cb(frame->buffer);
+        }
+        return OPRT_COM_ERROR;
     }
 
     s_active_frame = *frame;

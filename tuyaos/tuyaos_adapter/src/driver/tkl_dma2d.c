@@ -12,7 +12,6 @@
 
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <string.h>
 
 #if defined(JIELI_SELECTED_CHIP_WL83)
@@ -20,12 +19,38 @@
 #include "generic/typedef.h"
 #include "asm/dcache.h"
 #include "asm/dma2d_driver.h"
+#include "tkl_mutex.h"
 #include "tkl_system.h"
 
+static TKL_MUTEX_HANDLE  s_dma2d_lock;
 static TUYA_DMA2D_IRQ_CB s_irq_cb;
 static void             *s_irq_arg;
 static bool              s_hw_inited;
 static uint8_t           s_yuv422_rbs = 1U;
+
+static void _ensure_lock(void)
+{
+    if (s_dma2d_lock != NULL) {
+        return;
+    }
+
+    TKL_MUTEX_HANDLE new_lock = NULL;
+    if (tkl_mutex_create_init(&new_lock) != OPRT_OK || new_lock == NULL) {
+        return;
+    }
+
+    uint32_t irq_mask  = tkl_system_enter_critical();
+    bool     installed = false;
+    if (s_dma2d_lock == NULL) {
+        s_dma2d_lock = new_lock;
+        installed    = true;
+    }
+    tkl_system_exit_critical(irq_mask);
+
+    if (!installed) {
+        (void)tkl_mutex_release(new_lock);
+    }
+}
 
 static int _to_jldma2d_fmt(TUYA_FRAME_FMT_E fmt, uint32_t *out_fmt, uint32_t *out_bpp)
 {
@@ -66,6 +91,55 @@ static void _dcache_inv(void *buf, uint32_t len)
     uintptr_t start = (uintptr_t)buf & ~(uintptr_t)31U;
     uint32_t  bytes = (uint32_t)((((uintptr_t)buf + len + 31U) & ~(uintptr_t)31U) - start);
     DcuFlushinvRegion((u32 *)start, bytes);
+}
+
+static void _dcache_flush_rect(const uint8_t *buf, uint32_t row_bytes, uint32_t stride, uint16_t rows)
+{
+    if (buf == NULL || row_bytes == 0U || rows == 0U) {
+        return;
+    }
+    if (row_bytes == stride) {
+        _dcache_flush(buf, (uint32_t)rows * stride);
+        return;
+    }
+    for (uint16_t r = 0U; r < rows; r++) {
+        _dcache_flush(buf + (uint32_t)r * stride, row_bytes);
+    }
+}
+
+static void _dcache_prep_dst_rect(uint8_t *buf, uint32_t row_bytes, uint32_t stride, uint16_t rows)
+{
+    if (buf == NULL || row_bytes == 0U || rows == 0U) {
+        return;
+    }
+    if (row_bytes == stride) {
+        _dcache_inv(buf, (uint32_t)rows * stride);
+        return;
+    }
+    for (uint16_t r = 0U; r < rows; r++) {
+        _dcache_inv(buf + (uint32_t)r * stride, row_bytes);
+    }
+}
+
+static void _dcache_finish_dst_rect(uint8_t *buf, uint32_t row_bytes, uint32_t stride, uint16_t rows)
+{
+    if (buf == NULL || row_bytes == 0U || rows == 0U) {
+        return;
+    }
+    if (row_bytes == stride && (((uintptr_t)buf | ((uint32_t)rows * stride)) & 31U) == 0U) {
+        DcuInvalidRegion((u32 *)buf, (uint32_t)rows * stride);
+        return;
+    }
+    /* For partial rects or unaligned boundaries, only invalidate strictly covered
+     * 32-byte cache lines so neighbor writes sharing edge lines or stride gaps are kept. */
+    for (uint16_t r = 0U; r < rows; r++) {
+        uintptr_t row_addr = (uintptr_t)(buf + (uint32_t)r * stride);
+        uintptr_t start    = (row_addr + 31U) & ~(uintptr_t)31U;
+        uintptr_t end      = (row_addr + row_bytes) & ~(uintptr_t)31U;
+        if (end > start) {
+            DcuInvalidRegion((u32 *)start, (uint32_t)(end - start));
+        }
+    }
 }
 
 static void _probe_yuv422_rbs(void)
@@ -118,17 +192,25 @@ static void _probe_yuv422_rbs(void)
     uint16_t red0 = (uint16_t)((r0 >> 11) & 0x1FU);
     uint16_t red1 = (uint16_t)((r1 >> 11) & 0x1FU);
     s_yuv422_rbs  = (red1 >= red0) ? 1U : 0U;
-    printf("[tkl_dma2d] YUYV probe: rbs0=0x%04x(R=%u) rbs1=0x%04x(R=%u) -> use rbs=%u\n", r0, red0, r1, red1,
-           s_yuv422_rbs);
 }
 
-OPERATE_RET tkl_dma2d_init(const TUYA_DMA2D_BASE_CFG_T *cfg)
+static void _ensure_hw_init_locked(void)
 {
     if (!s_hw_inited) {
         dma2d_init();
         s_hw_inited = true;
         _probe_yuv422_rbs();
     }
+}
+
+OPERATE_RET tkl_dma2d_init(const TUYA_DMA2D_BASE_CFG_T *cfg)
+{
+    _ensure_lock();
+    if (s_dma2d_lock != NULL) {
+        tkl_mutex_lock(s_dma2d_lock);
+    }
+
+    _ensure_hw_init_locked();
 
     if (cfg != NULL) {
         s_irq_cb  = cfg->cb;
@@ -138,13 +220,22 @@ OPERATE_RET tkl_dma2d_init(const TUYA_DMA2D_BASE_CFG_T *cfg)
         s_irq_arg = NULL;
     }
 
+    if (s_dma2d_lock != NULL) {
+        tkl_mutex_unlock(s_dma2d_lock);
+    }
     return OPRT_OK;
 }
 
 OPERATE_RET tkl_dma2d_deinit(void)
 {
+    if (s_dma2d_lock != NULL) {
+        tkl_mutex_lock(s_dma2d_lock);
+    }
     s_irq_cb  = NULL;
     s_irq_arg = NULL;
+    if (s_dma2d_lock != NULL) {
+        tkl_mutex_unlock(s_dma2d_lock);
+    }
     return OPRT_OK;
 }
 
@@ -182,18 +273,22 @@ static OPERATE_RET _run_dma2d_transfer(TKL_DMA2D_FRAME_INFO_T *src, TKL_DMA2D_FR
         return OPRT_INVALID_PARM;
     }
 
-    if (!s_hw_inited) {
-        dma2d_init();
-        s_hw_inited = true;
+    _ensure_lock();
+    if (s_dma2d_lock != NULL) {
+        tkl_mutex_lock(s_dma2d_lock);
     }
 
-    uint32_t src_stride = (uint32_t)src->width * src_bpp;
-    uint32_t dst_stride = (uint32_t)dst->width * dst_bpp;
-    uint8_t *src_ptr    = src->pbuf + ((uint32_t)src->axis.y_axis * src->width + src->axis.x_axis) * src_bpp;
-    uint8_t *dst_ptr    = dst->pbuf + ((uint32_t)dst->axis.y_axis * dst->width + dst->axis.x_axis) * dst_bpp;
+    _ensure_hw_init_locked();
 
-    _dcache_flush(src_ptr, (uint32_t)cp_h * src_stride);
-    _dcache_inv(dst_ptr, (uint32_t)cp_h * dst_stride);
+    uint32_t src_stride    = (uint32_t)src->width * src_bpp;
+    uint32_t dst_stride    = (uint32_t)dst->width * dst_bpp;
+    uint32_t src_row_bytes = (uint32_t)cp_w * src_bpp;
+    uint32_t dst_row_bytes = (uint32_t)cp_w * dst_bpp;
+    uint8_t *src_ptr       = src->pbuf + ((uint32_t)src->axis.y_axis * src->width + src->axis.x_axis) * src_bpp;
+    uint8_t *dst_ptr       = dst->pbuf + ((uint32_t)dst->axis.y_axis * dst->width + dst->axis.x_axis) * dst_bpp;
+
+    _dcache_flush_rect(src_ptr, src_row_bytes, src_stride, cp_h);
+    _dcache_prep_dst_rect(dst_ptr, dst_row_bytes, dst_stride, cp_h);
 
     dma2d_reset_all_regs();
     dma2d_create_task();
@@ -224,15 +319,16 @@ static OPERATE_RET _run_dma2d_transfer(TKL_DMA2D_FRAME_INFO_T *src, TKL_DMA2D_FR
 
     dma2d_run();
     dma2d_wait_done();
-    {
-        uintptr_t start = (uintptr_t)dst_ptr & ~(uintptr_t)31U;
-        uint32_t  bytes =
-            (uint32_t)((((uintptr_t)dst_ptr + (uint32_t)cp_h * dst_stride + 31U) & ~(uintptr_t)31U) - start);
-        DcuInvalidRegion((u32 *)start, bytes);
+    _dcache_finish_dst_rect(dst_ptr, dst_row_bytes, dst_stride, cp_h);
+
+    TUYA_DMA2D_IRQ_CB cb  = s_irq_cb;
+    void             *arg = s_irq_arg;
+    if (s_dma2d_lock != NULL) {
+        tkl_mutex_unlock(s_dma2d_lock);
     }
 
-    if (s_irq_cb != NULL) {
-        s_irq_cb(TUYA_DMA2D_TRANS_COMPLETE_ISR, s_irq_arg);
+    if (cb != NULL) {
+        cb(TUYA_DMA2D_TRANS_COMPLETE_ISR, arg);
     }
     return OPRT_OK;
 }

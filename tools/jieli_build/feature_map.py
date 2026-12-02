@@ -291,6 +291,28 @@ CAMERA = Feature(
                 "apps/common/camera/sc1346_mipi/SC1346_mipi_ae.c",
                 "apps/common/camera/sc1346_mipi/SC1346_mipi_awb.c",
                 "apps/common/camera/sc1346_mipi/SC1346_mipi_iq.c",
+                "apps/common/camera/GC1084_DVP/GC1084_DVP.c",
+                "apps/common/camera/GC1084_DVP/GC1084_DVP_ae.c",
+                "apps/common/camera/GC1084_DVP/GC1084_DVP_awb.c",
+                "apps/common/camera/GC1084_DVP/GC1084_DVP_iq.c",
+                "apps/common/camera/N5_DVP/N5_DVP.c",
+                "apps/common/camera/SP140A_dvp/sp140a_dvp.c",
+                "apps/common/camera/SP140A_dvp/sp140a_dvp_ae.c",
+                "apps/common/camera/SP140A_dvp/sp140a_dvp_awb.c",
+                "apps/common/camera/SP140A_dvp/sp140a_dvp_iq.c",
+                "apps/common/camera/TVP5150A_DVP.c",
+                "apps/common/camera/bf20a6/bf20a6.c",
+                "apps/common/camera/gc0308/gc0308.c",
+                "apps/common/camera/h63p_dvp/h63p_dvp.c",
+                "apps/common/camera/h63p_dvp/h63p_dvp_ae.c",
+                "apps/common/camera/h63p_dvp/h63p_dvp_awb.c",
+                "apps/common/camera/h63p_dvp/h63p_dvp_iq.c",
+                "apps/common/camera/nt99141.c",
+                "apps/common/camera/ov2659/ov2659.c",
+                "apps/common/camera/sc1245_dvp/sc1245.c",
+                "apps/common/camera/sc1245_dvp/sc1245_ae.c",
+                "apps/common/camera/sc1245_dvp/sc1245_awb.c",
+                "apps/common/camera/sc1245_dvp/sc1245_iq.c",
             ),
         ),
     ),
@@ -311,6 +333,14 @@ CAMERA = Feature(
                 "apps/common/camera/sc1336_mipi",
                 "apps/common/camera/sc1345_mipi",
                 "apps/common/camera/sc1346_mipi",
+                "apps/common/camera/GC1084_DVP",
+                "apps/common/camera/N5_DVP",
+                "apps/common/camera/SP140A_dvp",
+                "apps/common/camera/bf20a6",
+                "apps/common/camera/gc0308",
+                "apps/common/camera/h63p_dvp",
+                "apps/common/camera/ov2659",
+                "apps/common/camera/sc1245_dvp",
             ),
         ),
     ),
@@ -524,7 +554,8 @@ def enabled_features(params: Mapping[str, str], *, has_display: bool) -> tuple[s
             # no camera is built, which is the default.
             if (params.get("CONFIG_JIELI_BOARD_CAMERA_GC2145", "").strip() in TRUTHY or
                     params.get("CONFIG_JIELI_BOARD_CAMERA_GC0310", "").strip() in TRUTHY or
-                    params.get("CONFIG_ENABLE_BOARD_CAMERA_CSI2", "").strip() in TRUTHY):
+                    params.get("CONFIG_ENABLE_BOARD_CAMERA_CSI2", "").strip() in TRUTHY or
+                    params.get("CONFIG_ENABLE_BOARD_CAMERA_DVP0", "").strip() in TRUTHY):
                 enabled.append(name)
             continue
         if feature.kconfig is None:

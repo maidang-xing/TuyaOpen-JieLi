@@ -80,10 +80,13 @@
 extern "C" {
 #endif
 
-
-
 /** Sensor description and requested outputs.
  *
+ *  @note @ref board_cfg describes how the module is wired to the host (control
+ *        bus and control pins). It lives in the public types header, so an
+ *        upper layer can fill it without depending on this private header. A
+ *        pin at TUYA_GPIO_NUM_MAX means that line is not wired and is managed
+ *        by the platform.
  *  @note @ref outputs is a caller-allocated array of TUYA_MEDIA_OUTPUT_CFG_T,
  *        one entry per wanted channel. init() deep-copies it, so the caller
  *        may release the cfg after init() returns.
@@ -94,12 +97,13 @@ extern "C" {
  *        rules.
  */
 typedef struct {
+    TUYA_MIPI_CSI_BOARD_CFG_T board_cfg;
     TUYA_CAMERA_FRAME_CFG_T   sensor_cfg;
 
-    UINT8_T                   output_num;
-    TUYA_MEDIA_OUTPUT_CFG_T  *outputs;
-    TUYA_CAMERA_EVENT_CB      event_cb;
-    VOID_T                   *event_arg;
+    UINT8_T                  output_num;
+    TUYA_MEDIA_OUTPUT_CFG_T *outputs;
+    TUYA_CAMERA_EVENT_CB     event_cb;
+    VOID_T                  *event_arg;
 } TUYA_MIPI_CSI_BASE_CFG_T;
 
 /**
@@ -129,6 +133,14 @@ OPERATE_RET tkl_mipi_csi_start(VOID_T);
  * @brief Stop streaming while keeping the sensor initialized.
  *
  * Idempotent. Use tkl_mipi_csi_deinit() to also release the sensor.
+ *
+ * @note Returning OPRT_OK guarantees that no new push callback (ch2/ch3) will
+ *       be started afterwards. Callbacks already in flight may still be
+ *       finishing, so a caller that needs the push path fully quiescent must
+ *       additionally wait for its own in-flight count to reach zero.
+ * @note Stop order: a caller that pulls frames must stop its puller first and
+ *       only then call stop()/deinit(). get_frame() must not be running
+ *       concurrently with either.
  *
  * @return OPRT_OK on success. Others on error, please refer to
  *         tuya_error_code.h
@@ -198,6 +210,16 @@ OPERATE_RET tkl_mipi_csi_set_gop(UINT32_T gop);
  *
  * Requires ch3 running.
  *
+ * @note **Random-access contract (P1-1/C5)**: the next encoded frame must be a
+ *       random access point the receiver can decode on its own. That requires
+ *       the receiver to obtain both a reliably identifiable IDR *and* the
+ *       matching, valid SPS/PPS parameter sets - either carried inline in the
+ *       same access unit or supplied through an explicitly defined side-channel
+ *       parameter-set protocol. A key-frame metadata flag alone is not
+ *       sufficient: it can aid identification but never substitutes for the
+ *       SPS/PPS. A caller that resumes decoding from this frame may rely on
+ *       exactly this guarantee.
+ *
  * @return OPRT_OK on success. Others on error, please refer to
  *         tuya_error_code.h
  */
@@ -217,8 +239,7 @@ OPERATE_RET tkl_mipi_csi_force_idr(VOID_T);
  * @return OPRT_OK on success. Others on error, please refer to
  *         tuya_error_code.h
  */
-OPERATE_RET tkl_mipi_csi_set_osd(TUYA_CAMERA_FRAME_CHANNEL_E channel,
-                                 const TUYA_OSD_T *osd);
+OPERATE_RET tkl_mipi_csi_set_osd(TUYA_CAMERA_FRAME_CHANNEL_E channel, const TUYA_OSD_T *osd);
 
 /**
  * @brief Pull one complete frame from a pull channel.
@@ -317,6 +338,19 @@ OPERATE_RET tkl_mipi_csi_get_exposure_luminance(UINT32_T *luminance);
  *         tuya_error_code.h
  */
 OPERATE_RET tkl_mipi_csi_set_color_to_gray(BOOL_T enable);
+
+/**
+ * @brief Enable or disable the ISP night-gamma curve.
+ *
+ * Brightens the shadows of the ISP output so a night scene stays readable,
+ * without changing the sensor exposure.
+ *
+ * @param[in] enable TRUE = night gamma on, FALSE = the normal curve
+ *
+ * @return OPRT_OK on success. Others on error, please refer to
+ *         tuya_error_code.h
+ */
+OPERATE_RET tkl_mipi_csi_set_night_gamma(BOOL_T enable);
 
 #ifdef __cplusplus
 }

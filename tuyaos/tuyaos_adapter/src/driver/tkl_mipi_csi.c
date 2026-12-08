@@ -215,6 +215,18 @@ OPERATE_RET tkl_mipi_csi_init(const TUYA_MIPI_CSI_BASE_CFG_T *cfg)
         return OPRT_INVALID_PARM;
     }
 
+    /* WL83 wires the sensor through the vendor ISP's static board path: the
+     * I2C bus, reset, power and MCLK all come from the board's staged vendor
+     * headers, so this adaptor drives none of them. The expected board_cfg is
+     * TUYA_MIPI_CSI_BOARD_CFG_INIT_DEFAULT (every pin TUYA_GPIO_NUM_MAX). A
+     * board that asks the generic driver to own a pin is rejected instead of
+     * silently ignoring it. */
+    if (cfg->board_cfg.scl < TUYA_GPIO_NUM_MAX || cfg->board_cfg.sda < TUYA_GPIO_NUM_MAX ||
+        cfg->board_cfg.reset.pin < TUYA_GPIO_NUM_MAX || cfg->board_cfg.power_ctrl.pin < TUYA_GPIO_NUM_MAX ||
+        cfg->board_cfg.clk < TUYA_GPIO_NUM_MAX) {
+        return OPRT_NOT_SUPPORTED;
+    }
+
     bool                    has_ch1 = false;
     TUYA_MEDIA_OUTPUT_CFG_T ch1_cfg;
     memset(&ch1_cfg, 0, sizeof(ch1_cfg));
@@ -404,7 +416,15 @@ OPERATE_RET tkl_mipi_csi_stop(VOID_T)
 
     if (s_push_thread != NULL) {
         if (s_push_exit_sem != NULL) {
-            (void)tkl_semaphore_wait(s_push_exit_sem, 2000U);
+            /* The push task only signals once it has left its loop and the
+             * consumer callback it was in, so OPRT_OK below is the evidence
+             * no further push callback can start. A timed-out join leaves the
+             * handle intact: the caller retries stop() instead of us reporting
+             * a quiescence we do not have. */
+            OPERATE_RET join_rt = tkl_semaphore_wait(s_push_exit_sem, 2000U);
+            if (join_rt != OPRT_OK) {
+                return join_rt;
+            }
         }
         (void)tkl_thread_release(s_push_thread);
         s_push_thread = NULL;
@@ -537,6 +557,12 @@ OPERATE_RET tkl_mipi_csi_set_color_to_gray(BOOL_T enable)
     return OPRT_NOT_SUPPORTED;
 }
 
+OPERATE_RET tkl_mipi_csi_set_night_gamma(BOOL_T enable)
+{
+    (void)enable;
+    return OPRT_NOT_SUPPORTED;
+}
+
 #else /* !JIELI_SELECTED_CHIP_WL83 */
 
 OPERATE_RET tkl_mipi_csi_init(const TUYA_MIPI_CSI_BASE_CFG_T *cfg)
@@ -618,6 +644,11 @@ OPERATE_RET tkl_mipi_csi_get_exposure_luminance(UINT32_T *luminance)
     return OPRT_NOT_SUPPORTED;
 }
 OPERATE_RET tkl_mipi_csi_set_color_to_gray(BOOL_T enable)
+{
+    (void)enable;
+    return OPRT_NOT_SUPPORTED;
+}
+OPERATE_RET tkl_mipi_csi_set_night_gamma(BOOL_T enable)
 {
     (void)enable;
     return OPRT_NOT_SUPPORTED;

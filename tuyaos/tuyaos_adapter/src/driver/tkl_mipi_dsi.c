@@ -52,6 +52,73 @@ static uint32_t _tkl_mipi_calc_h_ticks(uint32_t pixels, uint32_t bpp, int subtra
     return (val > 0) ? (uint32_t)val : 0U;
 }
 
+/* WL83 PLL4 (DSI link clock) window. The vendor MIPI LCD profiles register
+ * 280..414 MHz; below this window the PHY cannot lock and above it the SDK's
+ * divider path is out of spec, so an out-of-window request is rejected rather
+ * than silently clamped. */
+#define TKL_MIPI_DSI_PLL4_MIN_MHZ 100U
+#define TKL_MIPI_DSI_PLL4_MAX_MHZ 600U
+
+/* Sync Pulse Video Mode always puts 24-bit RGB888 on the link, whatever the
+ * framebuffer layout is (see video_timing.color_mode below). */
+#define TKL_MIPI_DSI_LINK_BPP 24U
+
+/* Besides the raw pixel payload the video-mode link carries HS/EoTp packets
+ * and BLLP low-power gaps. The vendor's 480x800@60 ST7701S profile pairs a
+ * 394.7 Mbps/lane payload with a 414 MHz PLL (~+4.9%); 5% covers it. */
+#define TKL_MIPI_DSI_OVERHEAD_PCT 105U
+
+/* The board may pin the derived figure explicitly (0 = derive from PCLK).
+ * tuya_kconfig.h emits Kconfig symbols without the CONFIG_ prefix, so accept
+ * either spelling. */
+#if !defined(CONFIG_JIELI_MIPI_DSI_PLL4_MHZ_OVERRIDE) && defined(JIELI_MIPI_DSI_PLL4_MHZ_OVERRIDE)
+#define CONFIG_JIELI_MIPI_DSI_PLL4_MHZ_OVERRIDE JIELI_MIPI_DSI_PLL4_MHZ_OVERRIDE
+#endif
+
+/**
+ * @brief Derive the WL83 PLL4 / DSI link clock from the panel's PCLK.
+ *
+ * @param[in]  pclk_hz  pixel clock in Hz (H_total * V_total * fps)
+ * @param[in]  n_lanes  active data lanes (1..2)
+ * @param[out] out_mhz  derived or overridden PLL4 frequency in MHz
+ *
+ * @return OPRT_OK, OPRT_INVALID_PARM on bad arguments, or
+ *         OPRT_NOT_SUPPORTED when the result leaves the PLL4 window.
+ */
+static OPERATE_RET _tkl_mipi_dsi_link_clock(uint32_t pclk_hz, uint8_t n_lanes, uint32_t *out_mhz)
+{
+    uint32_t mhz;
+
+    if (out_mhz == NULL || n_lanes == 0U) {
+        return OPRT_INVALID_PARM;
+    }
+
+#if defined(CONFIG_JIELI_MIPI_DSI_PLL4_MHZ_OVERRIDE) && (CONFIG_JIELI_MIPI_DSI_PLL4_MHZ_OVERRIDE > 0)
+    (void)pclk_hz;
+
+    mhz = (uint32_t)(CONFIG_JIELI_MIPI_DSI_PLL4_MHZ_OVERRIDE);
+#else
+    uint64_t lane_bps;
+    uint64_t link_bps;
+
+    /* Split the 24-bit-per-pixel payload over the active lanes, rounding the
+     * split up so a short final beat is still carried, then add the
+     * protocol/HS-LP overhead and quantize up to whole MHz:
+     *   480x800@60, 2 lanes: PCLK 32,947,200 Hz
+     *     lane_bps = 395,366,400 -> +5% = 415,134,720 -> 416 MHz,
+     * which matches the vendor's 414 MHz profile within one PLL step. */
+    lane_bps = ((uint64_t)pclk_hz * (uint64_t)TKL_MIPI_DSI_LINK_BPP + (uint64_t)n_lanes - 1ULL) / (uint64_t)n_lanes;
+    link_bps = (lane_bps * (uint64_t)TKL_MIPI_DSI_OVERHEAD_PCT + 99ULL) / 100ULL;
+    mhz      = (uint32_t)((link_bps + 999999ULL) / 1000000ULL);
+#endif
+
+    if (mhz < TKL_MIPI_DSI_PLL4_MIN_MHZ || mhz > TKL_MIPI_DSI_PLL4_MAX_MHZ) {
+        return OPRT_NOT_SUPPORTED;
+    }
+    *out_mhz = mhz;
+    return OPRT_OK;
+}
+
 OPERATE_RET tkl_mipi_dsi_set_input_mode(BOOL_T decompress)
 {
     return decompress ? OPRT_NOT_SUPPORTED : OPRT_OK;
@@ -60,14 +127,24 @@ OPERATE_RET tkl_mipi_dsi_set_input_mode(BOOL_T decompress)
 OPERATE_RET tkl_mipi_dsi_init(const TUYA_MIPI_BASE_CFG_T *base_cfg)
 {
     if (base_cfg == NULL || base_cfg->width == 0U || base_cfg->height == 0U || base_cfg->n_lanes == 0U ||
-        base_cfg->n_lanes > 2U) {
+        base_cfg->clk == 0U) {
         return OPRT_INVALID_PARM;
+    }
+    /* WL83 DSI host carries one or two data lanes. */
+    if (base_cfg->n_lanes > 2U) {
+        return OPRT_NOT_SUPPORTED;
     }
 
     uint32_t in_fmt;
     uint32_t bytes_per_pixel;
     switch (base_cfg->pixel_fmt) {
     case TUYA_PIXEL_FMT_RGB565:
+        in_fmt          = LCD_IN_RGB565;
+        bytes_per_pixel = 2U;
+        break;
+    case TUYA_PIXEL_FMT_RGB565_LE:
+        /* The DMM reads 16-bit pixels straight out of memory in CPU byte
+         * order, which is exactly the little-endian RGB565 layout. */
         in_fmt          = LCD_IN_RGB565;
         bytes_per_pixel = 2U;
         break;
@@ -79,18 +156,16 @@ OPERATE_RET tkl_mipi_dsi_init(const TUYA_MIPI_BASE_CFG_T *base_cfg)
         return OPRT_NOT_SUPPORTED;
     }
 
-    if (s_initialized) {
-        tkl_mipi_dsi_deinit();
+    /* Resolve the link clock before touching any live instance: a rejected
+     * request must not tear down a display that is already running. */
+    uint32_t    freq_mhz = 0U;
+    OPERATE_RET ret      = _tkl_mipi_dsi_link_clock(base_cfg->clk, base_cfg->n_lanes, &freq_mhz);
+    if (ret != OPRT_OK) {
+        return ret;
     }
 
-    uint32_t freq_mhz = base_cfg->clk;
-    if (freq_mhz >= 1000000U) {
-        freq_mhz /= 1000000U;
-    } else if (freq_mhz >= 1000U) {
-        freq_mhz /= 1000U;
-    }
-    if (freq_mhz == 0U) {
-        freq_mhz = 414U;
+    if (s_initialized) {
+        tkl_mipi_dsi_deinit();
     }
 
     const uint32_t out_bpp = 24U;
@@ -190,20 +265,29 @@ OPERATE_RET tkl_mipi_dsi_deinit(VOID_T)
         return OPRT_OK;
     }
 
-    s_next_addr = 0U;
-    if (s_started) {
+    /* Detach the frame-end ISR and freeze the state with IRQs masked: once
+     * mipi_set_isr_cb(0) returns no hook can start or latch another address,
+     * so the pending frame below is the only completion left to deliver. */
+    uint32_t irq_mask    = tkl_system_enter_critical();
+    bool     was_started = s_started;
+    s_next_addr          = 0U;
+    if (was_started) {
         mipi_set_isr_cb(0U);
-        dsi_dev_deinit();
-        dmm_deinit();
-        s_started = false;
-    } else {
-        dsi_dev_deinit();
     }
 
     tkl_mipi_dsi_flush_frame_t pending = s_active_frame;
     memset(&s_active_frame, 0, sizeof(s_active_frame));
     s_initialized = false;
+    s_started     = false;
     s_frame_bytes = 0U;
+    tkl_system_exit_critical(irq_mask);
+
+    /* Stop scanout first, then release the last accepted frame exactly once:
+     * the DMA can no longer read it at this point. */
+    dsi_dev_deinit();
+    if (was_started) {
+        dmm_deinit();
+    }
 
     if (pending.free_cb != NULL && pending.buffer != NULL) {
         pending.free_cb(pending.buffer);
@@ -252,8 +336,23 @@ OPERATE_RET tkl_mipi_dsi_tx_cmd(UINT8_T cmd, const VOID_T *param, UINT32_T size)
     return OPRT_OK;
 }
 
+/**
+ * @brief Deliver the single completion notification for one consumed frame.
+ *
+ * A NULL free_cb marks a borrowed frame: the caller keeps it alive and there is
+ * nothing to notify.
+ */
+static void _tkl_mipi_dsi_release(tkl_mipi_dsi_flush_frame_t *frame)
+{
+    if (frame->free_cb != NULL) {
+        frame->free_cb(frame->buffer);
+    }
+}
+
 OPERATE_RET tkl_mipi_dsi_flush(tkl_mipi_dsi_flush_frame_t *frame)
 {
+    /* These rejections happen before the frame is consumed: the caller keeps
+     * ownership and no free_cb will ever fire for it. */
     if (frame == NULL || frame->buffer == NULL) {
         return OPRT_INVALID_PARM;
     }
@@ -280,6 +379,10 @@ OPERATE_RET tkl_mipi_dsi_flush(tkl_mipi_dsi_flush_frame_t *frame)
         return OPRT_OK;
     }
 
+    /* From here on the frame is consumed. Every failure path returns
+     * OPRT_COM_ERROR (never OPRT_INVALID_PARM / OPRT_RESOURCE_NOT_READY) and
+     * delivers exactly one completion, so the caller knows the slot is owed to
+     * this call and must not release it itself. */
     tkl_mipi_dsi_flush_frame_t prev = s_active_frame;
     s_next_addr                     = (uintptr_t)frame->buffer;
     __asm__ volatile("" ::: "memory");
@@ -298,16 +401,20 @@ OPERATE_RET tkl_mipi_dsi_flush(tkl_mipi_dsi_flush_frame_t *frame)
     tkl_system_exit_critical(irq_mask);
 
     if (timed_out) {
-        /* Keep prev active because DMM is still scanning it; release the rejected frame. */
-        if (frame->free_cb != NULL && frame->buffer != prev.buffer) {
-            frame->free_cb(frame->buffer);
+        /* Keep prev active because DMM is still scanning it; release the
+         * rejected frame through its one completion notification. A buffer
+         * aliasing the active frame is not released here - it is still being
+         * scanned - and the bus layer rejects such a submission before it
+         * reaches this point. */
+        if (frame->buffer != prev.buffer) {
+            _tkl_mipi_dsi_release(frame);
         }
         return OPRT_COM_ERROR;
     }
 
     s_active_frame = *frame;
-    if (prev.free_cb != NULL && prev.buffer != NULL && prev.buffer != frame->buffer) {
-        prev.free_cb(prev.buffer);
+    if (prev.buffer != NULL && prev.buffer != frame->buffer) {
+        _tkl_mipi_dsi_release(&prev);
     }
 
     return OPRT_OK;

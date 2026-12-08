@@ -833,6 +833,18 @@ typedef struct {
     TUYA_GPIO_LEVEL_E level;
 } TUYA_GPIO_BASE_CFG_T;
 
+/**
+ * @brief gpio control pin: a pin plus the level that makes it active
+ *
+ * @note A @ref pin >= TUYA_GPIO_NUM_MAX means the pin is not wired and the
+ *       platform manages it. Zero-initialising is not "not wired" - it selects
+ *       TUYA_GPIO_NUM_0 - so the sentinel must always be filled in explicitly.
+ */
+typedef struct {
+    TUYA_GPIO_NUM_E   pin;
+    TUYA_GPIO_LEVEL_E active_level;
+} TUYA_GPIO_CTRL_T;
+
 typedef void (*TUYA_GPIO_IRQ_CB)(void *args);
 
 /**
@@ -1545,6 +1557,8 @@ typedef enum {
 	TUYA_PIXEL_FMT_RGB888,
     TUYA_PIXEL_FMT_MONOCHROME, /* binary pixel format, 1bit per pixel, 0 is black, 1 is white */ 
     TUYA_PIXEL_FMT_I2,
+    TUYA_PIXEL_FMT_RGB565_LE, /* 16-bit RGB565 stored little-endian */
+    TUYA_PIXEL_FMT_ARGB8888,  /* 32-bit ARGB8888 */
 } TUYA_DISPLAY_PIXEL_FMT_E;
 
 typedef enum {
@@ -1566,18 +1580,29 @@ typedef struct {
 	uint8_t vsync_pulse_width;            /**< rang 0~0x3F (0~7), should refer rgb device spec*/
 } TUYA_RGB_BASE_CFG_T;
 
+/**
+ * @brief MIPI-DSI panel timing and framebuffer description.
+ *
+ * @note @ref clk is strictly the pixel clock (PCLK) in Hz, i.e.
+ *       H_total * V_total * fps. It is not the DSI bit/lane rate and not a
+ *       MHz figure; the link rate is derived by the platform from the timing
+ *       below, the bus width and the panel's lane count.
+ * @note @ref pixel_fmt is the memory framebuffer format
+ *       (TUYA_DISPLAY_PIXEL_FMT_E). The link-side DSI pixel format is owned by
+ *       the platform / DSI controller and is not selected here.
+ */
 typedef struct {
-    uint32_t clk;
-    uint8_t n_lanes;
-    uint16_t width;
-    uint16_t height;
-    TUYA_DISPLAY_PIXEL_FMT_E pixel_fmt;
-    uint16_t hsync_back_porch;
-    uint16_t hsync_front_porch;
-    uint16_t vsync_back_porch;
-    uint16_t vsync_front_porch;
-    uint8_t hsync_pulse_width;
-    uint8_t vsync_pulse_width;
+    uint32_t                 clk;       /**< Pixel clock (PCLK) in Hz: H_total * V_total * fps */
+    uint8_t                  n_lanes;   /**< Active DSI data lanes (1..4; platform validates hw limit) */
+    uint16_t                 width;     /**< Active horizontal pixels */
+    uint16_t                 height;    /**< Active vertical lines */
+    TUYA_DISPLAY_PIXEL_FMT_E pixel_fmt; /**< Memory framebuffer format (link format owned by platform/DSI) */
+    uint16_t                 hsync_back_porch;
+    uint16_t                 hsync_front_porch;
+    uint16_t                 vsync_back_porch;
+    uint16_t                 vsync_front_porch;
+    uint8_t                  hsync_pulse_width;
+    uint8_t                  vsync_pulse_width;
 } TUYA_MIPI_BASE_CFG_T;
 
 typedef struct {
@@ -1814,6 +1839,34 @@ typedef struct {
     TUYA_MEDIA_BUF_CB           cb;
     VOID_T                     *arg;
 } TUYA_MEDIA_OUTPUT_CFG_T;
+
+/** MIPI-CSI sensor board wiring: control bus and the pins the host drives.
+ *
+ *  @note Every field is a sentinel-friendly description of how the module is
+ *        wired. A @ref reset / @ref power_ctrl with pin >= TUYA_GPIO_NUM_MAX,
+ *        or @ref clk >= TUYA_GPIO_NUM_MAX, means that line is not wired and is
+ *        managed by the platform instead of by the generic driver.
+ *  @note This lives in the public types header so an upper layer can describe
+ *        a module without depending on a platform-private tkl_mipi_csi.h.
+ */
+typedef struct {
+    TUYA_I2C_NUM_E   port;
+    TUYA_GPIO_NUM_E  scl;
+    TUYA_GPIO_NUM_E  sda;
+    TUYA_GPIO_CTRL_T reset;      /**< pin >= TUYA_GPIO_NUM_MAX = not wired / platform-managed */
+    TUYA_GPIO_CTRL_T power_ctrl; /**< pin >= TUYA_GPIO_NUM_MAX = not wired / platform-managed */
+    TUYA_GPIO_NUM_E  clk;        /**< XCLK/MCLK; TUYA_GPIO_NUM_MAX = not wired / platform-managed */
+} TUYA_MIPI_CSI_BOARD_CFG_T;
+
+#define TUYA_MIPI_CSI_BOARD_CFG_INIT_DEFAULT                                  \
+    {                                                                         \
+        .port       = TUYA_I2C_NUM_0,                                         \
+        .scl        = TUYA_GPIO_NUM_MAX,                                      \
+        .sda        = TUYA_GPIO_NUM_MAX,                                      \
+        .reset      = {TUYA_GPIO_NUM_MAX, TUYA_GPIO_LEVEL_HIGH},              \
+        .power_ctrl = {TUYA_GPIO_NUM_MAX, TUYA_GPIO_LEVEL_HIGH},              \
+        .clk        = TUYA_GPIO_NUM_MAX,                                      \
+    }
 
 typedef struct {
     UINT16_T dst_x;

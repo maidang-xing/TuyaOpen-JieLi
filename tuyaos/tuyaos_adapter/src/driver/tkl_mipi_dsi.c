@@ -138,17 +138,11 @@ OPERATE_RET tkl_mipi_dsi_init(const TUYA_MIPI_BASE_CFG_T *base_cfg)
     uint32_t in_fmt;
     uint32_t bytes_per_pixel;
     switch (base_cfg->pixel_fmt) {
-    case TUYA_PIXEL_FMT_RGB565:
+    case TY_PIXEL_FMT_RGB565:
         in_fmt          = LCD_IN_RGB565;
         bytes_per_pixel = 2U;
         break;
-    case TUYA_PIXEL_FMT_RGB565_LE:
-        /* The DMM reads 16-bit pixels straight out of memory in CPU byte
-         * order, which is exactly the little-endian RGB565 layout. */
-        in_fmt          = LCD_IN_RGB565;
-        bytes_per_pixel = 2U;
-        break;
-    case TUYA_PIXEL_FMT_RGB888:
+    case TY_PIXEL_FMT_RGB888:
         in_fmt          = LCD_IN_RGB888;
         bytes_per_pixel = 3U;
         break;
@@ -156,10 +150,9 @@ OPERATE_RET tkl_mipi_dsi_init(const TUYA_MIPI_BASE_CFG_T *base_cfg)
         return OPRT_NOT_SUPPORTED;
     }
 
-    /* Resolve the link clock before touching any live instance: a rejected
-     * request must not tear down a display that is already running. */
+    uint32_t    pclk_hz  = (base_cfg->clk > 1000U) ? base_cfg->clk : (base_cfg->clk * 1000000U);
     uint32_t    freq_mhz = 0U;
-    OPERATE_RET ret      = _tkl_mipi_dsi_link_clock(base_cfg->clk, base_cfg->n_lanes, &freq_mhz);
+    OPERATE_RET ret      = _tkl_mipi_dsi_link_clock(pclk_hz, base_cfg->n_lanes, &freq_mhz);
     if (ret != OPRT_OK) {
         return ret;
     }

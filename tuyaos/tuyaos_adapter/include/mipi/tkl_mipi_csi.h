@@ -16,6 +16,26 @@
 extern "C" {
 #endif
 
+/** Board-specific MIPI-CSI sensor wiring. */
+typedef struct {
+    TUYA_I2C_NUM_E   port;
+    TUYA_GPIO_NUM_E  scl;
+    TUYA_GPIO_NUM_E  sda;
+    TUYA_GPIO_CTRL_T reset;
+    TUYA_GPIO_CTRL_T power_ctrl;
+    TUYA_GPIO_NUM_E  clk;
+} TUYA_MIPI_CSI_BOARD_CFG_T;
+
+#define TUYA_MIPI_CSI_BOARD_CFG_INIT_DEFAULT                                  \
+    {                                                                         \
+        .port       = TUYA_I2C_NUM_0,                                         \
+        .scl        = TUYA_GPIO_NUM_MAX,                                      \
+        .sda        = TUYA_GPIO_NUM_MAX,                                      \
+        .reset      = {TUYA_GPIO_NUM_MAX, TUYA_GPIO_LEVEL_HIGH},              \
+        .power_ctrl = {TUYA_GPIO_NUM_MAX, TUYA_GPIO_LEVEL_HIGH},              \
+        .clk        = TUYA_GPIO_NUM_MAX,                                      \
+    }
+
 /** MIPI-CSI camera initialization configuration (board wiring + sensor + outputs). */
 typedef struct {
     TUYA_MIPI_CSI_BOARD_CFG_T board_cfg;

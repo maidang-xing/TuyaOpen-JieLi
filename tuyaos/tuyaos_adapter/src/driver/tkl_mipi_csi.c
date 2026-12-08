@@ -44,7 +44,7 @@ static bool                    s_ch1_enabled;
 static TUYA_MEDIA_OUTPUT_CFG_T s_ch1_cfg;
 static TUYA_CAMERA_FRAME_CFG_T s_sensor_cfg;
 static TUYA_CAMERA_EVENT_CB    s_event_cb;
-static VOID_T                 *s_event_arg;
+static void                 *s_event_arg;
 
 static void             *s_video_dev;
 static void             *s_fb_dev;
@@ -104,7 +104,7 @@ static void _csi_stop_hardware_locked(void)
     }
 }
 
-static OPERATE_RET _csi_pull_one(TUYA_MEDIA_BUF_T **out, UINT32_T timeout_ms)
+static OPERATE_RET _csi_pull_one(TUYA_MEDIA_BUF_T **out, uint32_t timeout_ms)
 {
     if (out == NULL) {
         return OPRT_INVALID_PARM;
@@ -169,12 +169,12 @@ static OPERATE_RET _csi_pull_one(TUYA_MEDIA_BUF_T **out, UINT32_T timeout_ms)
         DcuInvalidRegion((u32 *)aligned_addr, aligned_len);
     }
 
-    wrap->pub.buffer    = (UINT8_T *)wrap->map.baddr;
+    wrap->pub.buffer    = (uint8_t *)wrap->map.baddr;
     wrap->pub.length    = len;
     wrap->pub.free_cb   = _csi_media_buf_free;
     wrap->pub.channel   = TUYA_CAMERA_FRAME_CHANNEL_1;
     wrap->pub.format    = TUYA_FRAME_FMT_YUV420;
-    wrap->pub.timestamp = (UINT64_T)tkl_system_get_millisecond();
+    wrap->pub.timestamp = (uint64_t)tkl_system_get_millisecond();
     wrap->pub.width     = w;
     wrap->pub.height    = h;
     wrap->pub.priv      = wrap;
@@ -184,7 +184,7 @@ static OPERATE_RET _csi_pull_one(TUYA_MEDIA_BUF_T **out, UINT32_T timeout_ms)
     return OPRT_OK;
 }
 
-static VOID_T _csi_push_task(VOID_T *arg)
+static void _csi_push_task(void *arg)
 {
     (void)arg;
     while (s_push_running) {
@@ -231,7 +231,7 @@ OPERATE_RET tkl_mipi_csi_init(const TUYA_MIPI_CSI_BASE_CFG_T *cfg)
     TUYA_MEDIA_OUTPUT_CFG_T ch1_cfg;
     memset(&ch1_cfg, 0, sizeof(ch1_cfg));
 
-    for (UINT8_T i = 0U; i < cfg->output_num; i++) {
+    for (uint8_t i = 0U; i < cfg->output_num; i++) {
         const TUYA_MEDIA_OUTPUT_CFG_T *o = &cfg->outputs[i];
         if (o->channel == TUYA_CAMERA_FRAME_CHANNEL_0) {
             return OPRT_NOT_SUPPORTED;
@@ -285,7 +285,7 @@ OPERATE_RET tkl_mipi_csi_init(const TUYA_MIPI_CSI_BASE_CFG_T *cfg)
     return OPRT_OK;
 }
 
-OPERATE_RET tkl_mipi_csi_start(VOID_T)
+OPERATE_RET tkl_mipi_csi_start(void)
 {
     if (!s_initialized || !s_ch1_enabled) {
         return OPRT_RESOURCE_NOT_READY;
@@ -399,7 +399,7 @@ OPERATE_RET tkl_mipi_csi_start(VOID_T)
     return OPRT_OK;
 }
 
-OPERATE_RET tkl_mipi_csi_stop(VOID_T)
+OPERATE_RET tkl_mipi_csi_stop(void)
 {
     if (!s_initialized) {
         return OPRT_OK;
@@ -440,7 +440,7 @@ OPERATE_RET tkl_mipi_csi_stop(VOID_T)
     return OPRT_OK;
 }
 
-OPERATE_RET tkl_mipi_csi_deinit(VOID_T)
+OPERATE_RET tkl_mipi_csi_deinit(void)
 {
     if (!s_initialized) {
         return OPRT_OK;
@@ -460,7 +460,7 @@ OPERATE_RET tkl_mipi_csi_deinit(VOID_T)
     return OPRT_OK;
 }
 
-OPERATE_RET tkl_mipi_csi_get_frame(TUYA_CAMERA_FRAME_CHANNEL_E channel, TUYA_MEDIA_BUF_T **out, UINT32_T timeout_ms)
+OPERATE_RET tkl_mipi_csi_get_frame(TUYA_CAMERA_FRAME_CHANNEL_E channel, TUYA_MEDIA_BUF_T **out, uint32_t timeout_ms)
 {
     if (out == NULL || channel != TUYA_CAMERA_FRAME_CHANNEL_1) {
         return OPRT_INVALID_PARM;
@@ -499,7 +499,7 @@ OPERATE_RET tkl_mipi_csi_cancel_channel(TUYA_CAMERA_FRAME_CHANNEL_E channel)
     return OPRT_OK;
 }
 
-OPERATE_RET tkl_mipi_csi_set_pp(TUYA_CAMERA_FRAME_CHANNEL_E channel, UINT16_T width, UINT16_T height)
+OPERATE_RET tkl_mipi_csi_set_pp(TUYA_CAMERA_FRAME_CHANNEL_E channel, uint16_t width, uint16_t height)
 {
     (void)channel;
     (void)width;
@@ -507,19 +507,19 @@ OPERATE_RET tkl_mipi_csi_set_pp(TUYA_CAMERA_FRAME_CHANNEL_E channel, UINT16_T wi
     return OPRT_NOT_SUPPORTED;
 }
 
-OPERATE_RET tkl_mipi_csi_set_bitrate(UINT32_T bitrate)
+OPERATE_RET tkl_mipi_csi_set_bitrate(uint32_t bitrate)
 {
     (void)bitrate;
     return OPRT_NOT_SUPPORTED;
 }
 
-OPERATE_RET tkl_mipi_csi_set_gop(UINT32_T gop)
+OPERATE_RET tkl_mipi_csi_set_gop(uint32_t gop)
 {
     (void)gop;
     return OPRT_NOT_SUPPORTED;
 }
 
-OPERATE_RET tkl_mipi_csi_force_idr(VOID_T)
+OPERATE_RET tkl_mipi_csi_force_idr(void)
 {
     return OPRT_NOT_SUPPORTED;
 }
@@ -545,7 +545,7 @@ OPERATE_RET tkl_mipi_csi_get_mirror_flip(BOOL_T *hmirror, BOOL_T *vflip)
     return OPRT_NOT_SUPPORTED;
 }
 
-OPERATE_RET tkl_mipi_csi_get_exposure_luminance(UINT32_T *luminance)
+OPERATE_RET tkl_mipi_csi_get_exposure_luminance(uint32_t *luminance)
 {
     (void)luminance;
     return OPRT_NOT_SUPPORTED;
@@ -570,36 +570,36 @@ OPERATE_RET tkl_mipi_csi_init(const TUYA_MIPI_CSI_BASE_CFG_T *cfg)
     (void)cfg;
     return OPRT_NOT_SUPPORTED;
 }
-OPERATE_RET tkl_mipi_csi_start(VOID_T)
+OPERATE_RET tkl_mipi_csi_start(void)
 {
     return OPRT_NOT_SUPPORTED;
 }
-OPERATE_RET tkl_mipi_csi_stop(VOID_T)
+OPERATE_RET tkl_mipi_csi_stop(void)
 {
     return OPRT_NOT_SUPPORTED;
 }
-OPERATE_RET tkl_mipi_csi_deinit(VOID_T)
+OPERATE_RET tkl_mipi_csi_deinit(void)
 {
     return OPRT_NOT_SUPPORTED;
 }
-OPERATE_RET tkl_mipi_csi_set_pp(TUYA_CAMERA_FRAME_CHANNEL_E channel, UINT16_T width, UINT16_T height)
+OPERATE_RET tkl_mipi_csi_set_pp(TUYA_CAMERA_FRAME_CHANNEL_E channel, uint16_t width, uint16_t height)
 {
     (void)channel;
     (void)width;
     (void)height;
     return OPRT_NOT_SUPPORTED;
 }
-OPERATE_RET tkl_mipi_csi_set_bitrate(UINT32_T bitrate)
+OPERATE_RET tkl_mipi_csi_set_bitrate(uint32_t bitrate)
 {
     (void)bitrate;
     return OPRT_NOT_SUPPORTED;
 }
-OPERATE_RET tkl_mipi_csi_set_gop(UINT32_T gop)
+OPERATE_RET tkl_mipi_csi_set_gop(uint32_t gop)
 {
     (void)gop;
     return OPRT_NOT_SUPPORTED;
 }
-OPERATE_RET tkl_mipi_csi_force_idr(VOID_T)
+OPERATE_RET tkl_mipi_csi_force_idr(void)
 {
     return OPRT_NOT_SUPPORTED;
 }
@@ -609,7 +609,7 @@ OPERATE_RET tkl_mipi_csi_set_osd(TUYA_CAMERA_FRAME_CHANNEL_E channel, const TUYA
     (void)osd;
     return OPRT_NOT_SUPPORTED;
 }
-OPERATE_RET tkl_mipi_csi_get_frame(TUYA_CAMERA_FRAME_CHANNEL_E channel, TUYA_MEDIA_BUF_T **out, UINT32_T timeout_ms)
+OPERATE_RET tkl_mipi_csi_get_frame(TUYA_CAMERA_FRAME_CHANNEL_E channel, TUYA_MEDIA_BUF_T **out, uint32_t timeout_ms)
 {
     (void)channel;
     (void)out;
@@ -638,7 +638,7 @@ OPERATE_RET tkl_mipi_csi_get_mirror_flip(BOOL_T *hmirror, BOOL_T *vflip)
     (void)vflip;
     return OPRT_NOT_SUPPORTED;
 }
-OPERATE_RET tkl_mipi_csi_get_exposure_luminance(UINT32_T *luminance)
+OPERATE_RET tkl_mipi_csi_get_exposure_luminance(uint32_t *luminance)
 {
     (void)luminance;
     return OPRT_NOT_SUPPORTED;

@@ -252,7 +252,7 @@ OPERATE_RET tkl_mipi_dsi_init(const TUYA_MIPI_BASE_CFG_T *base_cfg)
     return OPRT_OK;
 }
 
-OPERATE_RET tkl_mipi_dsi_deinit(VOID_T)
+OPERATE_RET tkl_mipi_dsi_deinit(void)
 {
     if (!s_initialized) {
         return OPRT_OK;
@@ -289,7 +289,7 @@ OPERATE_RET tkl_mipi_dsi_deinit(VOID_T)
     return OPRT_OK;
 }
 
-OPERATE_RET tkl_mipi_dsi_tx_cmd(UINT8_T cmd, const VOID_T *param, UINT32_T size)
+OPERATE_RET tkl_mipi_dsi_tx_cmd(uint8_t cmd, const void *param, uint32_t size)
 {
     if (!s_initialized) {
         return OPRT_RESOURCE_NOT_READY;
@@ -427,12 +427,12 @@ OPERATE_RET tkl_mipi_dsi_init(const TUYA_MIPI_BASE_CFG_T *base_cfg)
     return OPRT_NOT_SUPPORTED;
 }
 
-OPERATE_RET tkl_mipi_dsi_deinit(VOID_T)
+OPERATE_RET tkl_mipi_dsi_deinit(void)
 {
     return OPRT_NOT_SUPPORTED;
 }
 
-OPERATE_RET tkl_mipi_dsi_tx_cmd(UINT8_T cmd, const VOID_T *param, UINT32_T size)
+OPERATE_RET tkl_mipi_dsi_tx_cmd(uint8_t cmd, const void *param, uint32_t size)
 {
     (void)cmd;
     (void)param;

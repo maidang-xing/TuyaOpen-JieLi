@@ -56,7 +56,7 @@ file(STRINGS "${JIELI_EVALUATED_KCONFIG_FILE}" JIELI_EVALUATED_KCONFIG_LINES)
 # Kconfiglib omits this bool when ENABLE_DISPLAY is off. When display is on,
 # write_config emits an explicit n for the visible default, so only an
 # explicitly disabled display permits this gate to be absent.
-set(JIELI_OPTIONAL_ADAPTER_SOURCE_GATES CONFIG_ENABLE_MIPI_DSI)
+set(JIELI_OPTIONAL_ADAPTER_SOURCE_GATES CONFIG_ENABLE_MIPI_DSI CONFIG_ENABLE_MIPI_CSI CONFIG_ENABLE_DMA2D)
 
 function(jieli_lookup_evaluated_config symbol output_variable)
     set(config_value "")
@@ -195,6 +195,14 @@ endif()
 jieli_lookup_evaluated_config("CONFIG_JIELI_BOARD_DUAL_BANK" dual_bank_value)
 if(dual_bank_value STREQUAL "y")
     target_compile_definitions(${JIELI_ADAPTER_NAME} PRIVATE CONFIG_DOUBLE_BANK_ENABLE=1)
+endif()
+if(CONFIG_CHIP_CHOICE STREQUAL "wl83")
+    jieli_lookup_evaluated_config("CONFIG_JIELI_MIPI_DSI_PLL4_MHZ_OVERRIDE" JIELI_MIPI_DSI_PLL4_OVERRIDE)
+    if(JIELI_MIPI_DSI_PLL4_OVERRIDE MATCHES "^[0-9]+$" AND NOT JIELI_MIPI_DSI_PLL4_OVERRIDE STREQUAL "0")
+        target_compile_definitions(${JIELI_ADAPTER_NAME} PRIVATE
+            CONFIG_JIELI_MIPI_DSI_PLL4_MHZ_OVERRIDE=${JIELI_MIPI_DSI_PLL4_OVERRIDE}
+        )
+    endif()
 endif()
 if(CONFIG_CHIP_CHOICE STREQUAL "wl82" AND CONFIG_BOARD_CHOICE STREQUAL "AC79_DevKitBoard")
     target_compile_definitions(${JIELI_ADAPTER_NAME} PRIVATE JIELI_AC79_DEVKIT_BOARD=1)

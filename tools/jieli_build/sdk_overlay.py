@@ -988,7 +988,7 @@ def create_staging_tree(
     camera = camera_path(config_values)
     if camera is not None:
         if chip.name == "wl83":
-            if camera != "wl83_csi2":
+            if camera not in ("wl83_csi2", "wl83_dvp0"):
                 raise BuildError(f"unsupported WL83 camera path: {camera}")
             configure_camera_board_header(board_header, camera)
             configure_camera_app_config(app_config_file, camera, config_values)

@@ -138,11 +138,12 @@ OPERATE_RET tkl_mipi_dsi_init(const TUYA_MIPI_BASE_CFG_T *base_cfg)
     uint32_t in_fmt;
     uint32_t bytes_per_pixel;
     switch (base_cfg->pixel_fmt) {
-    case TY_PIXEL_FMT_RGB565:
+    case TUYA_PIXEL_FMT_RGB565:
+    case TUYA_PIXEL_FMT_RGB565_LE:
         in_fmt          = LCD_IN_RGB565;
         bytes_per_pixel = 2U;
         break;
-    case TY_PIXEL_FMT_RGB888:
+    case TUYA_PIXEL_FMT_RGB888:
         in_fmt          = LCD_IN_RGB888;
         bytes_per_pixel = 3U;
         break;

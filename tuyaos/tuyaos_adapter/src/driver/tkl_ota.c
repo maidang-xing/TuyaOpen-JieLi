@@ -236,14 +236,24 @@ OPERATE_RET tkl_ota_start_notify(uint32_t image_size, TUYA_OTA_TYPE_E type, TUYA
      * fail and the transfer would be abandoned after the first buffer. */
     (void)norflash_open(NULL, NULL, NULL);
     (void)norflash_ioctl(NULL, IOCTL_SET_WRITE_PROTECT, 0);
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    /* WL83 dual_bank_update_allow_check(0) enables JL container header parsing
+     * in dual_bank_update_write(); non-zero skips container parsing and fails. */
+    ret = dual_bank_passive_update_init(0u, 0u, (uint16_t)JIELI_OTA_CHUNK_DEFAULT, NULL);
+#else
     ret = dual_bank_passive_update_init(0u, image_size, (uint16_t)JIELI_OTA_CHUNK_DEFAULT, NULL);
+#endif
     if (ret != 0) {
         printf("[JIELI_OTA] init failed ret=%d size=%u\n", ret, (unsigned)image_size);
         return OPRT_COM_ERROR;
     }
     max_buf = get_dual_bank_passive_update_max_buf();
     s_ota_chunk = (max_buf >= 256u) ? max_buf : JIELI_OTA_CHUNK_DEFAULT;
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    if (dual_bank_update_allow_check(0u) != 0) {
+#else
     if (dual_bank_update_allow_check(image_size) != 0) {
+#endif
         printf("[JIELI_OTA] allow_check failed size=%u\n", (unsigned)image_size);
         (void)dual_bank_passive_update_exit(NULL);
         return OPRT_COM_ERROR;

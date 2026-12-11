@@ -36,7 +36,7 @@
  * separate first write before switching to aligned chunks
  * (apps/common/update/net_update.c). Same treatment here, or every write lands
  * 0x20 bytes off once the device runs from bank B. */
-#if defined(CONFIG_DOUBLE_BANK_ENABLE) && !defined(JIELI_SELECTED_CHIP_WL83)
+#if defined(CONFIG_DOUBLE_BANK_ENABLE)
 extern u32 get_target_udate_addr(void);
 #endif
 
@@ -248,7 +248,7 @@ OPERATE_RET tkl_ota_start_notify(uint32_t image_size, TUYA_OTA_TYPE_E type, TUYA
         (void)dual_bank_passive_update_exit(NULL);
         return OPRT_COM_ERROR;
     }
-#if defined(CONFIG_DOUBLE_BANK_ENABLE) && !defined(JIELI_SELECTED_CHIP_WL83)
+#if defined(CONFIG_DOUBLE_BANK_ENABLE)
     {
         /* Bytes between the update bank start and the first 4 KiB line; the
          * head is written as one call so every later write is aligned. */
@@ -455,7 +455,7 @@ OPERATE_RET tkl_ota_end_notify(BOOL_T reset)
         int match = 0;
 
         tkl_system_sleep(200u);
-#if defined(CONFIG_DOUBLE_BANK_ENABLE) && !defined(JIELI_SELECTED_CHIP_WL83)
+#if defined(CONFIG_DOUBLE_BANK_ENABLE)
         {
             /* One direct read of the update area, bypassing the engine, to show
              * that the bank really starts with the payload. */

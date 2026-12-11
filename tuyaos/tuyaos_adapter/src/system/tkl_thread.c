@@ -57,8 +57,11 @@ OPERATE_RET tkl_thread_create(TKL_THREAD_HANDLE *thread, const char *name, uint3
         native_name = "tuya_sw_timer";
     }
     strncpy(jieli_thread->name, native_name, sizeof(jieli_thread->name) - 1u);
+    /* pi32v2 frames and hardware stack-limit checks leave little margin for
+     * TLS-heavy 4 KiB tasks; reserve 1 KiB extra per task in external DDR. */
+    uint32_t jieli_stack = (stack_size <= (UINT32_MAX - 1024u)) ? (stack_size + 1024u) : stack_size;
     if (os_task_create(jieli_tkl_thread_entry, jieli_thread, jieli_tkl_map_priority(priority),
-                       (stack_size + 3u) / 4u, 0, jieli_thread->name) != 0) {
+                       (jieli_stack + 3u) / 4u, 0, jieli_thread->name) != 0) {
         free(jieli_thread);
         return OPRT_OS_ADAPTER_THRD_CREAT_FAILED;
     }

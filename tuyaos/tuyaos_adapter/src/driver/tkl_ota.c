@@ -279,14 +279,18 @@ OPERATE_RET tkl_ota_start_notify(uint32_t image_size, TUYA_OTA_TYPE_E type, TUYA
 #endif
 }
 
-/* dual_bank_update_write() returns 0 on success and a non-zero error code on
- * failure; the vendor's own Tuya port aborts on any non-zero value. */
+/* WL82 dual_bank_update_write() returns 0 on success; WL83 returns the written
+ * byte count (len) on success and negative error codes on failure. */
 static OPERATE_RET jieli_ota_write(const uint8_t *data, uint32_t len)
 {
     uint32_t pos = s_ota_stream_pos;
     int ret = (int)dual_bank_update_write((void *)data, (uint16_t)len, NULL);
 
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    if (ret < 0 || (ret != 0 && ret != (int)len)) {
+#else
     if (ret != 0) {
+#endif
         printf("[JIELI_OTA] write failed ret=%d len=%u\n", ret, (unsigned)len);
         return OPRT_COM_ERROR;
     }

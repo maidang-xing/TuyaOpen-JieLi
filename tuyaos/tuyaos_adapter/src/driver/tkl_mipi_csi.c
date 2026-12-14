@@ -260,7 +260,7 @@ static OPERATE_RET _csi_pull_one(TUYA_MEDIA_BUF_T **out, uint32_t timeout_ms)
         if (timeout_ms == 0U || waited_ms >= timeout_ms) {
             break;
         }
-        uint32_t step = (timeout_ms - waited_ms > 1U) ? 1U : (timeout_ms - waited_ms);
+        uint32_t step = (timeout_ms - waited_ms > 5U) ? 5U : (timeout_ms - waited_ms);
         tkl_system_sleep(step);
         waited_ms += step;
     }

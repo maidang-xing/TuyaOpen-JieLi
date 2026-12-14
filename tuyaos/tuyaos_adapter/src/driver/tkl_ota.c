@@ -44,7 +44,7 @@ static uint8_t s_ota_active;
 static uint32_t s_ota_chunk = JIELI_OTA_CHUNK_DEFAULT;
 static TKL_SEM_HANDLE s_ota_finish_sem;
 static volatile int s_ota_finish_state; /* 0 running, 1 done, -1 failed */
-static uint8_t s_ota_head_buf[JIELI_OTA_CHUNK_DEFAULT];
+static uint8_t s_ota_head_buf[JIELI_OTA_CHUNK_DEFAULT + 32u];
 static uint32_t s_ota_head_len;  /* bytes needed to reach the first 4 KiB line */
 static uint32_t s_ota_head_fill; /* bytes of that head buffered so far */
 static uint32_t s_ota_written;   /* bytes handed to the engine so far */
@@ -237,8 +237,8 @@ OPERATE_RET tkl_ota_start_notify(uint32_t image_size, TUYA_OTA_TYPE_E type, TUYA
     (void)norflash_open(NULL, NULL, NULL);
     (void)norflash_ioctl(NULL, IOCTL_SET_WRITE_PROTECT, 0);
 #if defined(JIELI_SELECTED_CHIP_WL83)
-    /* WL83 dual_bank_update_allow_check(0) enables JL container header parsing
-     * in dual_bank_update_write(); non-zero skips container parsing and fails. */
+    /* WL83 dual_bank_update_allow_check() always enables JL container parsing
+     * in dual_bank_update_write(); pass 0 like vendor net_update.c. */
     ret = dual_bank_passive_update_init(0u, 0u, (uint16_t)JIELI_OTA_CHUNK_DEFAULT, NULL);
 #else
     ret = dual_bank_passive_update_init(0u, image_size, (uint16_t)JIELI_OTA_CHUNK_DEFAULT, NULL);
@@ -398,9 +398,46 @@ OPERATE_RET tkl_ota_data_process(TUYA_OTA_DATA_T *pack, uint32_t *remain_len)
             if (s_ota_payload_len == 0u) {
                 (void)jieli_ota_parse_payload(s_ota_head_buf, s_ota_head_len);
             }
+#if defined(JIELI_SELECTED_CHIP_WL83)
+            if (s_ota_payload_off >= 2u * JIELI_JL_HEAD_SIZE && s_ota_payload_off <= s_ota_head_len &&
+                s_ota_head_len + JIELI_JL_HEAD_SIZE <= sizeof(s_ota_head_buf)) {
+                /* WL83 dual_bank_update_write() returns -3 if cbuf has <256 bytes,
+                 * and consumes update_data+app_core as the outer manifest before
+                 * expecting a section header at payload_off. Replay the 32-byte
+                 * app_core header inline so the whole head goes in one >=256B call. */
+                uint32_t tail_len = s_ota_head_len - s_ota_payload_off;
+                uint32_t total = s_ota_head_len + JIELI_JL_HEAD_SIZE;
+                uint8_t *payload = &s_ota_head_buf[s_ota_payload_off + JIELI_JL_HEAD_SIZE];
+                int hdr_ret;
+
+                if (tail_len > 0u) {
+                    memmove(payload, &s_ota_head_buf[s_ota_payload_off], tail_len);
+                }
+                memcpy(&s_ota_head_buf[s_ota_payload_off],
+                       &s_ota_head_buf[s_ota_payload_off - JIELI_JL_HEAD_SIZE], JIELI_JL_HEAD_SIZE);
+                hdr_ret = (int)dual_bank_update_write((void *)s_ota_head_buf, (uint16_t)total, NULL);
+                if (hdr_ret < 0 || (hdr_ret != 0 && hdr_ret != (int)total)) {
+                    printf("[JIELI_OTA] head write failed ret=%d len=%u\n", hdr_ret, (unsigned)total);
+                    return OPRT_COM_ERROR;
+                }
+                s_ota_written += s_ota_head_len;
+                s_ota_stream_pos += s_ota_head_len;
+                if (tail_len > 0u && s_ota_payload_len != 0u) {
+                    uint32_t n = (tail_len > s_ota_payload_len) ? s_ota_payload_len : tail_len;
+                    s_ota_crc = jieli_ota_crc16(s_ota_crc, payload, n);
+                    if (!s_ota_probe_set && n >= sizeof(s_ota_probe)) {
+                        memcpy(s_ota_probe, payload, sizeof(s_ota_probe));
+                        s_ota_probe_set = 1u;
+                    }
+                }
+            } else if (jieli_ota_write(s_ota_head_buf, s_ota_head_len) != OPRT_OK) {
+                return OPRT_COM_ERROR;
+            }
+#else
             if (jieli_ota_write(s_ota_head_buf, s_ota_head_len) != OPRT_OK) {
                 return OPRT_COM_ERROR;
             }
+#endif
             continue;
         }
 

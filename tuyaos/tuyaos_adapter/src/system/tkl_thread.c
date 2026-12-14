@@ -22,7 +22,9 @@ static u8 jieli_tkl_map_priority(uint32_t priority)
     if (priority > 5u) {
         priority = 5u;
     }
-    return (u8)(10u + (5u - priority));
+    /* Tuya priority 0 (THREAD_PRIO_5) is lowest and 5 (THREAD_PRIO_0) is highest;
+     * FreeRTOS/WL83 os_task_create() uses larger numbers for higher priority. */
+    return (u8)(10u + priority);
 }
 
 static void jieli_tkl_thread_entry(void *arg)

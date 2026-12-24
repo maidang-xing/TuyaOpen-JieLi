@@ -239,6 +239,20 @@ static const jieli_wl82_uart0_pin_group_t s_wl82_uart0_pin_groups[] = {
 static int s_wl82_uart0_pin_group = -1;
 static uint32_t s_wl82_uart0_tx_pin = UINT32_MAX;
 static uint32_t s_wl82_uart0_rx_pin = UINT32_MAX;
+static uint32_t s_wl82_pwm_pins[2] = {UINT32_MAX, UINT32_MAX};
+
+uint32_t jieli_pinmux_wl82_pwm_pin_get(TUYA_PWM_NUM_E ch_id)
+{
+    uint32_t pin;
+
+    if ((uint32_t)ch_id >= 2u) {
+        return UINT32_MAX;
+    }
+    spin_lock(&s_pinmux_lock);
+    pin = s_wl82_pwm_pins[ch_id];
+    spin_unlock(&s_pinmux_lock);
+    return pin;
+}
 
 typedef struct {
     uint32_t scl_pin;
@@ -576,7 +590,24 @@ static OPERATE_RET tkl_io_pinmux_config_unlocked(TUYA_PIN_NAME_E pin, TUYA_PIN_F
         }
     }
 
+    if (pin_func == TUYA_PWM0 || pin_func == TUYA_PWM1) {
+        uint32_t idx = (pin_func == TUYA_PWM0) ? 0u : 1u;
+        if (s_wl82_pwm_pins[1u - idx] == (uint32_t)pin) {
+            return OPRT_INVALID_PARM;
+        }
+        s_wl82_pwm_pins[idx] = (uint32_t)pin;
+        return OPRT_OK;
+    }
+
     if (pin_func == TUYA_GPIO) {
+        if (s_wl82_pwm_pins[0] == (uint32_t)pin) {
+            s_wl82_pwm_pins[0] = UINT32_MAX;
+            return OPRT_OK;
+        }
+        if (s_wl82_pwm_pins[1] == (uint32_t)pin) {
+            s_wl82_pwm_pins[1] = UINT32_MAX;
+            return OPRT_OK;
+        }
         if (s_wl82_uart0_pin_group >= 0 &&
             (pin == s_wl82_uart0_pin_groups[s_wl82_uart0_pin_group].tx_pin ||
              pin == s_wl82_uart0_pin_groups[s_wl82_uart0_pin_group].rx_pin)) {

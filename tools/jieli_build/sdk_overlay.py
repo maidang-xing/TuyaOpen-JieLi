@@ -574,7 +574,6 @@ def peripheral_pin_digest(config_values: Optional[Mapping[str, str]]) -> str:
         "CONFIG_JIELI_BOARD_PWM2_L_PIN",
         "CONFIG_JIELI_BOARD_PWM3_H_PIN",
         "CONFIG_JIELI_BOARD_PWM3_L_PIN",
-        "CONFIG_JIELI_BOARD_PWM0_PIN",
         "CONFIG_JIELI_BOARD_IIC0_SCL_PIN",
         "CONFIG_JIELI_BOARD_IIC0_SDA_PIN",
         "CONFIG_JIELI_BOARD_IIC1_SCL_PIN",

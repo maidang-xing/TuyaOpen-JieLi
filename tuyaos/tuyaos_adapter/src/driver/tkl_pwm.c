@@ -1,5 +1,6 @@
 #include "tkl_pwm.h"
 #include "tuya_error_code.h"
+#include "jieli_pinmux_internal.h"
 
 #include <stdint.h>
 
@@ -76,8 +77,10 @@ static u8 s_pwm_added[MCPWM_MAX_NUM];
 #define PWM_RUN           TKL_PWM_IOC_WRITE_U32(1)
 #define PWM_FORDIRC       TKL_PWM_IOC_WRITE_U32(2)
 #define PWM_REVDIRC       TKL_PWM_IOC_WRITE_U32(3)
+#define PWM_ADD_CHANNEL   TKL_PWM_IOC_WRITE_U32(4)
 #define PWM_SET_FREQ      TKL_PWM_IOC_WRITE_U32(6)
 #define PWM_SET_DUTY      TKL_PWM_IOC_WRITE_U32(7)
+#define PWM_REMOV_CHANNEL TKL_PWM_IOC_WRITE_U32(8)
 
 /* Channel masks: the same bit positions as asm/pwm.h (PWMCHx_H is bit x,
  * PWMCHx_L is bit 10+x). */
@@ -91,22 +94,19 @@ static u8 s_pwm_added[MCPWM_MAX_NUM];
 #define PWMCH2_L          (1U << (PWM_CHL_OFFSET + 2))
 #define PWMCH3_L          (1U << (PWM_CHL_OFFSET + 3))
 
-/* WL82 PWM runs on TIMER2/TIMER3 output channels, not MCPWM. A timer output
- * takes one pin and one channel per device, so the adapter registers pwm1 with
- * TIMER2 on the pin the board declares (PH2 by default, which is what the
- * vendor DevKitBoard uses for its own PWM sample). TKL PWM0 is that single
- * channel; it is not a complementary pair, so only the forward direction
- * exists. */
+/* WL82 Timer PWM runs on TIMER2 (OUTPUT_CHANNEL2) and TIMER3 (OUTPUT_CHANNEL3).
+ * Each timer output takes one arbitrary free GPIO: PH2 and PC6 by default,
+ * overridable before tkl_pwm_init() via tkl_io_pinmux_config(pin, TUYA_PWM0/1). */
 #include "asm/gpio.h"
 
 /* asm/pwm.h is not includable here (it pulls vendor filesystem declarations
- * that conflict with libc), so its channel bit is spelled out: TIME_PWM_OFFSET
- * is 20 and TIMER2 is the first timer output. */
+ * that conflict with libc), so its channel bits are spelled out: TIME_PWM_OFFSET
+ * is 20, TIMER2 is bit 20 and TIMER3 is bit 21. */
 #define PWM_TIMER2_OPCH2  (1U << 20)
+#define PWM_TIMER3_OPCH3  (1U << 21)
 
-#ifndef TUYA_BOARD_PWM0_PIN
-#define TUYA_BOARD_PWM0_PIN IO_PORTH_02
-#endif
+#define JIELI_WL82_PWM0_DEFAULT_PIN IO_PORTH_02
+#define JIELI_WL82_PWM1_DEFAULT_PIN IO_PORTC_06
 
 typedef struct {
     uint32_t con;
@@ -134,18 +134,29 @@ struct pwm_platform_data {
 
 extern const struct device_operations pwm_dev_ops;
 
-static const struct pwm_platform_data s_pwm1_pd = {
+static struct pwm_platform_data s_pwm1_pd = {
     .treg = NULL,
     .creg = NULL,
     .duty = 50.0f,
     .deathtime = 0u,
     .point_bit = 0u,
-    .port = TUYA_BOARD_PWM0_PIN,
+    .port = JIELI_WL82_PWM0_DEFAULT_PIN,
     .pwm_ch = PWM_TIMER2_OPCH2,
     .freq = 1000u,
 };
 REGISTER_DEVICE(pwm1_node) = { "pwm1", &pwm_dev_ops, (void *)&s_pwm1_pd };
-#define JIELI_WL82_PWM_PORT TUYA_BOARD_PWM0_PIN
+
+static uint8_t s_wl82_pwm_added[2];
+static TUYA_PWM_NUM_E s_wl82_initial_ch = TUYA_PWM_NUM_0;
+
+static uint32_t jieli_wl82_pwm_port(TUYA_PWM_NUM_E ch_id)
+{
+    uint32_t requested = jieli_pinmux_wl82_pwm_pin_get(ch_id);
+    if (requested != UINT32_MAX) {
+        return requested;
+    }
+    return ch_id == TUYA_PWM_NUM_0 ? JIELI_WL82_PWM0_DEFAULT_PIN : JIELI_WL82_PWM1_DEFAULT_PIN;
+}
 #endif
 
 /* PWM, built on each chip's `pwm1` device.
@@ -200,8 +211,11 @@ static uint32_t jieli_pwm_channel_bit(TUYA_PWM_NUM_E ch_id)
     default:             return 0u;
     }
 #else
-    /* WL82 exposes a single timer output; there is no H/L pair to select. */
-    return ch_id == TUYA_PWM_NUM_0 ? PWM_TIMER2_OPCH2 : 0u;
+    switch (ch_id) {
+    case TUYA_PWM_NUM_0: return PWM_TIMER2_OPCH2;
+    case TUYA_PWM_NUM_1: return PWM_TIMER3_OPCH3;
+    default:             return 0u;
+    }
 #endif
 }
 
@@ -218,7 +232,7 @@ static int jieli_pwm_channel_has_pins(TUYA_PWM_NUM_E ch_id)
 #if defined(JIELI_SELECTED_CHIP_WL83)
     return ch_id < TKL_PWM_MAX_CHANNEL;
 #else
-    return ch_id == TUYA_PWM_NUM_0;
+    return ch_id == TUYA_PWM_NUM_0 || ch_id == TUYA_PWM_NUM_1;
 #endif
 }
 
@@ -316,6 +330,13 @@ OPERATE_RET tkl_pwm_init(TUYA_PWM_NUM_E ch_id, const TUYA_PWM_BASE_CFG_T *cfg)
     }
 
     if (s_pwm_handle == NULL) {
+#if !defined(JIELI_SELECTED_CHIP_WL83)
+        s_pwm1_pd.port = jieli_wl82_pwm_port(ch_id);
+        s_pwm1_pd.pwm_ch = jieli_pwm_channel_bit(ch_id);
+        s_pwm1_pd.freq = cfg->frequency;
+        jieli_pwm_duty_percent(cfg, &s_pwm1_pd.duty, &s_pwm1_pd.point_bit);
+        s_wl82_initial_ch = ch_id;
+#endif
         s_pwm_handle = dev_open("pwm1", NULL);
         if (s_pwm_handle == NULL) {
             return OPRT_NOT_SUPPORTED;
@@ -332,6 +353,22 @@ OPERATE_RET tkl_pwm_init(TUYA_PWM_NUM_E ch_id, const TUYA_PWM_BASE_CFG_T *cfg)
             return OPRT_OS_ADAPTER_PWM_INIT_FAILED;
         }
         s_pwm_added[ch_id] = 1u;
+    }
+#else
+    if (ch_id != s_wl82_initial_ch && !s_wl82_pwm_added[ch_id]) {
+        struct pwm_platform_data pd;
+
+        pd.treg = NULL;
+        pd.creg = NULL;
+        jieli_pwm_duty_percent(cfg, &pd.duty, &pd.point_bit);
+        pd.deathtime = 0u;
+        pd.port = jieli_wl82_pwm_port(ch_id);
+        pd.pwm_ch = jieli_pwm_channel_bit(ch_id);
+        pd.freq = cfg->frequency;
+        if (dev_ioctl(s_pwm_handle, PWM_ADD_CHANNEL, (u32)(uintptr_t)&pd) < 0) {
+            return OPRT_OS_ADAPTER_PWM_INIT_FAILED;
+        }
+        s_wl82_pwm_added[ch_id] = 1u;
     }
 #endif
 
@@ -406,7 +443,7 @@ static OPERATE_RET jieli_pwm_apply(TUYA_PWM_NUM_E ch_id, BOOL_T run)
         pd.duty = duty;
         pd.deathtime = 0u;
         pd.point_bit = point_bit;
-        pd.port = JIELI_WL82_PWM_PORT;
+        pd.port = jieli_wl82_pwm_port(ch_id);
         pd.pwm_ch = jieli_pwm_channel_bit(ch_id);
         pd.freq = cfg->frequency;
         if (pd.freq != 0u) {
@@ -466,6 +503,22 @@ OPERATE_RET tkl_pwm_deinit(TUYA_PWM_NUM_E ch_id)
                 jieli_pwm_channel_pd((TUYA_PWM_NUM_E)i, &s_pwm_cfg[i], &pd);
                 (void)dev_ioctl(s_pwm_handle, IOCTL_PWM_SET_REMOV_CHANNEL, (u32)(uintptr_t)&pd);
                 s_pwm_added[i] = 0u;
+            }
+        }
+#else
+        for (i = 0; i < 2u; i++) {
+            if (s_wl82_pwm_added[i]) {
+                struct pwm_platform_data pd;
+
+                pd.treg = NULL;
+                pd.creg = NULL;
+                jieli_pwm_duty_percent(&s_pwm_cfg[i], &pd.duty, &pd.point_bit);
+                pd.deathtime = 0u;
+                pd.port = jieli_wl82_pwm_port((TUYA_PWM_NUM_E)i);
+                pd.pwm_ch = jieli_pwm_channel_bit((TUYA_PWM_NUM_E)i);
+                pd.freq = s_pwm_cfg[i].frequency;
+                (void)dev_ioctl(s_pwm_handle, PWM_REMOV_CHANNEL, (u32)(uintptr_t)&pd);
+                s_wl82_pwm_added[i] = 0u;
             }
         }
 #endif
@@ -568,7 +621,7 @@ OPERATE_RET tkl_pwm_polarity_set(TUYA_PWM_NUM_E ch_id, TUYA_PWM_POLARITY_E polar
         pd.duty = 0.0f;
         pd.deathtime = 0u;
         pd.point_bit = 0u;
-        pd.port = JIELI_WL82_PWM_PORT;
+        pd.port = jieli_wl82_pwm_port(ch_id);
         pd.pwm_ch = jieli_pwm_channel_bit(ch_id);
         pd.freq = 0u;
         if (dev_ioctl(s_pwm_handle,
@@ -617,15 +670,8 @@ OPERATE_RET tkl_pwm_multichannel_start(TUYA_PWM_NUM_E *ch_id, uint8_t num)
     if (ch_id == NULL || num == 0u) {
         return OPRT_INVALID_PARM;
     }
-#if !defined(JIELI_SELECTED_CHIP_WL83)
-    /* The vendor's own example for this part states that after open only a
-     * single channel group can be selected. A "multi-channel start" here would
-     * silently leave all but the last channel unconfigured. */
-    (void)i;
-    return OPRT_NOT_SUPPORTED;
-#else
-    /* Not atomic: the vendor ioctl sets one group at a time, so consecutive
-     * starts are the closest honest equivalent. */
+    /* Not atomic: the vendor ioctl sets one group/channel at a time, so
+     * consecutive starts are the closest honest equivalent. */
     for (i = 0; i < num; i++) {
         OPERATE_RET rt = tkl_pwm_start(ch_id[i]);
         if (rt != OPRT_OK) {
@@ -633,7 +679,6 @@ OPERATE_RET tkl_pwm_multichannel_start(TUYA_PWM_NUM_E *ch_id, uint8_t num)
         }
     }
     return OPRT_OK;
-#endif
 }
 
 OPERATE_RET tkl_pwm_multichannel_stop(TUYA_PWM_NUM_E *ch_id, uint8_t num)
@@ -643,10 +688,6 @@ OPERATE_RET tkl_pwm_multichannel_stop(TUYA_PWM_NUM_E *ch_id, uint8_t num)
     if (ch_id == NULL || num == 0u) {
         return OPRT_INVALID_PARM;
     }
-#if !defined(JIELI_SELECTED_CHIP_WL83)
-    (void)i;
-    return OPRT_NOT_SUPPORTED;
-#else
     for (i = 0; i < num; i++) {
         OPERATE_RET rt = tkl_pwm_stop(ch_id[i]);
         if (rt != OPRT_OK) {
@@ -654,7 +695,6 @@ OPERATE_RET tkl_pwm_multichannel_stop(TUYA_PWM_NUM_E *ch_id, uint8_t num)
         }
     }
     return OPRT_OK;
-#endif
 }
 
 OPERATE_RET tkl_pwm_cap_start(TUYA_PWM_NUM_E ch_id, const TUYA_PWM_CAP_IRQ_T *cfg)

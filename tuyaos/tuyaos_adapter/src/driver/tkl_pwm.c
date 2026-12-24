@@ -146,8 +146,8 @@ static struct pwm_platform_data s_pwm1_pd = {
 };
 REGISTER_DEVICE(pwm1_node) = { "pwm1", &pwm_dev_ops, (void *)&s_pwm1_pd };
 
-static uint8_t s_wl82_pwm_added[2];
-static TUYA_PWM_NUM_E s_wl82_initial_ch = TUYA_PWM_NUM_0;
+static uint8_t s_wl82_pwm_attached[2];
+static uint32_t s_wl82_pwm_active_port[2];
 
 static uint32_t jieli_wl82_pwm_port(TUYA_PWM_NUM_E ch_id)
 {
@@ -298,6 +298,24 @@ static void jieli_pwm_channel_pd(TUYA_PWM_NUM_E ch_id, const TUYA_PWM_BASE_CFG_T
     jieli_pwm_duty_percent(cfg, &pd->pwm_config.duty, &pd->pwm_config.point_bit);
     pd->hd_level = s_pwm1_pd.hd_level;
 }
+#else
+static void jieli_wl82_pwm_fill_pd(TUYA_PWM_NUM_E ch_id, const TUYA_PWM_BASE_CFG_T *cfg,
+                                   uint32_t port, struct pwm_platform_data *pd)
+{
+    pd->treg = NULL;
+    pd->creg = NULL;
+    if (cfg != NULL) {
+        jieli_pwm_duty_percent(cfg, &pd->duty, &pd->point_bit);
+        pd->freq = cfg->frequency;
+    } else {
+        pd->duty = 0.0f;
+        pd->point_bit = 0u;
+        pd->freq = 1000u;
+    }
+    pd->deathtime = 0u;
+    pd->port = port;
+    pd->pwm_ch = jieli_pwm_channel_bit(ch_id);
+}
 #endif
 
 /* A failed configure/run sequence may have already changed some registers.
@@ -331,16 +349,19 @@ OPERATE_RET tkl_pwm_init(TUYA_PWM_NUM_E ch_id, const TUYA_PWM_BASE_CFG_T *cfg)
 
     if (s_pwm_handle == NULL) {
 #if !defined(JIELI_SELECTED_CHIP_WL83)
-        s_pwm1_pd.port = jieli_wl82_pwm_port(ch_id);
-        s_pwm1_pd.pwm_ch = jieli_pwm_channel_bit(ch_id);
-        s_pwm1_pd.freq = cfg->frequency;
-        jieli_pwm_duty_percent(cfg, &s_pwm1_pd.duty, &s_pwm1_pd.point_bit);
-        s_wl82_initial_ch = ch_id;
+        uint32_t port = jieli_wl82_pwm_port(ch_id);
+        jieli_wl82_pwm_fill_pd(ch_id, cfg, port, &s_pwm1_pd);
 #endif
         s_pwm_handle = dev_open("pwm1", NULL);
         if (s_pwm_handle == NULL) {
             return OPRT_NOT_SUPPORTED;
         }
+#if !defined(JIELI_SELECTED_CHIP_WL83)
+        s_wl82_pwm_attached[ch_id] = 1u;
+        s_wl82_pwm_active_port[ch_id] = port;
+        /* dev_open() immediately starts output; hold stopped until tkl_pwm_start(). */
+        (void)dev_ioctl(s_pwm_handle, PWM_STOP, (u32)(uintptr_t)&s_pwm1_pd);
+#endif
     }
 
 #if defined(JIELI_SELECTED_CHIP_WL83)
@@ -355,20 +376,27 @@ OPERATE_RET tkl_pwm_init(TUYA_PWM_NUM_E ch_id, const TUYA_PWM_BASE_CFG_T *cfg)
         s_pwm_added[ch_id] = 1u;
     }
 #else
-    if (ch_id != s_wl82_initial_ch && !s_wl82_pwm_added[ch_id]) {
-        struct pwm_platform_data pd;
+    {
+        uint32_t desired_port = jieli_wl82_pwm_port(ch_id);
+        if (s_wl82_pwm_attached[ch_id] && s_wl82_pwm_active_port[ch_id] != desired_port) {
+            struct pwm_platform_data old_pd;
 
-        pd.treg = NULL;
-        pd.creg = NULL;
-        jieli_pwm_duty_percent(cfg, &pd.duty, &pd.point_bit);
-        pd.deathtime = 0u;
-        pd.port = jieli_wl82_pwm_port(ch_id);
-        pd.pwm_ch = jieli_pwm_channel_bit(ch_id);
-        pd.freq = cfg->frequency;
-        if (dev_ioctl(s_pwm_handle, PWM_ADD_CHANNEL, (u32)(uintptr_t)&pd) < 0) {
-            return OPRT_OS_ADAPTER_PWM_INIT_FAILED;
+            jieli_wl82_pwm_fill_pd(ch_id, &s_pwm_cfg[ch_id], s_wl82_pwm_active_port[ch_id], &old_pd);
+            (void)dev_ioctl(s_pwm_handle, PWM_STOP, (u32)(uintptr_t)&old_pd);
+            (void)dev_ioctl(s_pwm_handle, PWM_REMOV_CHANNEL, (u32)(uintptr_t)&old_pd);
+            s_wl82_pwm_attached[ch_id] = 0u;
         }
-        s_wl82_pwm_added[ch_id] = 1u;
+        if (!s_wl82_pwm_attached[ch_id]) {
+            struct pwm_platform_data pd;
+
+            jieli_wl82_pwm_fill_pd(ch_id, cfg, desired_port, &pd);
+            if (dev_ioctl(s_pwm_handle, PWM_ADD_CHANNEL, (u32)(uintptr_t)&pd) < 0) {
+                return OPRT_OS_ADAPTER_PWM_INIT_FAILED;
+            }
+            (void)dev_ioctl(s_pwm_handle, PWM_STOP, (u32)(uintptr_t)&pd);
+            s_wl82_pwm_attached[ch_id] = 1u;
+            s_wl82_pwm_active_port[ch_id] = desired_port;
+        }
     }
 #endif
 
@@ -483,6 +511,15 @@ OPERATE_RET tkl_pwm_deinit(TUYA_PWM_NUM_E ch_id)
     if (s_pwm_inited[ch_id]) {
         OPERATE_RET rt = tkl_pwm_stop(ch_id);
         if (rt != OPRT_OK) return rt;
+#if !defined(JIELI_SELECTED_CHIP_WL83)
+        if (s_pwm_handle != NULL && s_wl82_pwm_attached[ch_id]) {
+            struct pwm_platform_data pd;
+
+            jieli_wl82_pwm_fill_pd(ch_id, &s_pwm_cfg[ch_id], s_wl82_pwm_active_port[ch_id], &pd);
+            (void)dev_ioctl(s_pwm_handle, PWM_REMOV_CHANNEL, (u32)(uintptr_t)&pd);
+            s_wl82_pwm_attached[ch_id] = 0u;
+        }
+#endif
         s_pwm_inited[ch_id] = 0u;
         s_pwm_running[ch_id] = 0u;
     }
@@ -507,18 +544,12 @@ OPERATE_RET tkl_pwm_deinit(TUYA_PWM_NUM_E ch_id)
         }
 #else
         for (i = 0; i < 2u; i++) {
-            if (s_wl82_pwm_added[i]) {
+            if (s_wl82_pwm_attached[i]) {
                 struct pwm_platform_data pd;
 
-                pd.treg = NULL;
-                pd.creg = NULL;
-                jieli_pwm_duty_percent(&s_pwm_cfg[i], &pd.duty, &pd.point_bit);
-                pd.deathtime = 0u;
-                pd.port = jieli_wl82_pwm_port((TUYA_PWM_NUM_E)i);
-                pd.pwm_ch = jieli_pwm_channel_bit((TUYA_PWM_NUM_E)i);
-                pd.freq = s_pwm_cfg[i].frequency;
+                jieli_wl82_pwm_fill_pd((TUYA_PWM_NUM_E)i, &s_pwm_cfg[i], s_wl82_pwm_active_port[i], &pd);
                 (void)dev_ioctl(s_pwm_handle, PWM_REMOV_CHANNEL, (u32)(uintptr_t)&pd);
-                s_wl82_pwm_added[i] = 0u;
+                s_wl82_pwm_attached[i] = 0u;
             }
         }
 #endif

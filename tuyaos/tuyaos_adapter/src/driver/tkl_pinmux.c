@@ -349,6 +349,31 @@ static int jieli_wl82_route_conflicts(uint32_t owner, int candidate_group)
             }
         }
     }
+    for (i = 0; i < candidate_count; i++) {
+        if (candidate_pins[i] == s_wl82_pwm_pins[0] ||
+            candidate_pins[i] == s_wl82_pwm_pins[1]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int jieli_wl82_pin_used_by_route(uint32_t pin)
+{
+    uint32_t active_pins[4], active_count, owner, i;
+
+    for (owner = JIELI_WL82_ROUTE_UART0; owner <= JIELI_WL82_ROUTE_SPI2; owner++) {
+        int active_group = jieli_wl82_route_group(owner);
+        if (active_group < 0 ||
+            jieli_wl82_route_pins(owner, active_group, active_pins, &active_count) != 0) {
+            continue;
+        }
+        for (i = 0; i < active_count; i++) {
+            if (active_pins[i] == pin) {
+                return 1;
+            }
+        }
+    }
     return 0;
 }
 
@@ -582,17 +607,45 @@ static OPERATE_RET tkl_io_pinmux_config_unlocked(TUYA_PIN_NAME_E pin, TUYA_PIN_F
 
     {
         uint32_t spi_port;
-        if (jieli_wl82_spi_role(pin_func, &spi_port) >= 0) {
-            /* WL82 SPI is a fixed group table, not a per-pin mux: the pins come
-             * from the group the platform data names, so a single pin request
-             * cannot be honoured. Use jieli_wl82_spi_pinmux_select() instead. */
-            return OPRT_NOT_SUPPORTED;
+        int role = jieli_wl82_spi_role(pin_func, &spi_port);
+        if (role >= 0) {
+            unsigned int i;
+            int matched_group = -1;
+            OPERATE_RET rt;
+
+            for (i = 0; i < sizeof(s_wl82_spi_pin_groups) / sizeof(s_wl82_spi_pin_groups[0]); i++) {
+                const jieli_wl82_spi_pin_group_t *entry = &s_wl82_spi_pin_groups[i];
+                uint32_t expected = (role == 0) ? entry->miso_pin
+                                  : (role == 1) ? entry->mosi_pin
+                                                : entry->clk_pin;
+                if (entry->spi_port == spi_port && expected == (uint32_t)pin) {
+                    matched_group = (int)entry->group;
+                    break;
+                }
+            }
+            if (matched_group < 0) {
+                return OPRT_NOT_SUPPORTED;
+            }
+            if (s_wl82_spi_route_group[spi_port] >= 0 &&
+                s_wl82_spi_route_group[spi_port] != matched_group) {
+                return OPRT_INVALID_PARM;
+            }
+            if (jieli_wl82_route_conflicts(JIELI_WL82_ROUTE_SPI0 + spi_port, matched_group)) {
+                return OPRT_INVALID_PARM;
+            }
+            rt = jieli_wl82_spi_pinmux_select(spi_port, (uint32_t)matched_group);
+            if (rt != OPRT_OK) {
+                return rt;
+            }
+            s_wl82_spi_route_group[spi_port] = matched_group;
+            return OPRT_OK;
         }
     }
 
     if (pin_func == TUYA_PWM0 || pin_func == TUYA_PWM1) {
         uint32_t idx = (pin_func == TUYA_PWM0) ? 0u : 1u;
-        if (s_wl82_pwm_pins[1u - idx] == (uint32_t)pin) {
+        if (s_wl82_pwm_pins[1u - idx] == (uint32_t)pin ||
+            jieli_wl82_pin_used_by_route((uint32_t)pin)) {
             return OPRT_INVALID_PARM;
         }
         s_wl82_pwm_pins[idx] = (uint32_t)pin;

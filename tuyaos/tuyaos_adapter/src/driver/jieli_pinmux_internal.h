@@ -19,6 +19,7 @@ void jieli_pinmux_spi_pins_get(TUYA_SPI_NUM_E port, uint32_t *clk_pin, uint32_t 
 /* Timer PWM pins requested through tkl_io_pinmux_config(pin, TUYA_PWM0/1) on
  * WL82. UINT32_MAX keeps tkl_pwm.c's built-in fallback pin. */
 uint32_t jieli_pinmux_wl82_pwm_pin_get(TUYA_PWM_NUM_E ch_id);
+OPERATE_RET jieli_wl82_spi_pinmux_select(uint32_t spi_port, uint32_t group);
 #endif
 
 #endif

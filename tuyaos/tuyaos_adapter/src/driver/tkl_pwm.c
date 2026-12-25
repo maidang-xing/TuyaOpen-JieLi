@@ -40,9 +40,26 @@
 #ifndef TUYA_BOARD_PWM3_L_PIN
 #define TUYA_BOARD_PWM3_L_PIN IO_PORTB_13
 #endif
+#ifndef TUYA_BOARD_TIMER_PWM2_PIN
+#define TUYA_BOARD_TIMER_PWM2_PIN (-1)
+#endif
+#ifndef TUYA_BOARD_TIMER_PWM3_PIN
+#define TUYA_BOARD_TIMER_PWM3_PIN (-1)
+#endif
+#ifndef TUYA_BOARD_TIMER_PWM4_PIN
+#define TUYA_BOARD_TIMER_PWM4_PIN (-1)
+#endif
+#ifndef TUYA_BOARD_TIMER_PWM5_PIN
+#define TUYA_BOARD_TIMER_PWM5_PIN (-1)
+#endif
 
 static struct pwm_platform_data s_pwm1_pd = {
-    .timer_pwm_port = { -1, -1, -1, -1 },
+    .timer_pwm_port = {
+        TUYA_BOARD_TIMER_PWM2_PIN,
+        TUYA_BOARD_TIMER_PWM3_PIN,
+        TUYA_BOARD_TIMER_PWM4_PIN,
+        TUYA_BOARD_TIMER_PWM5_PIN,
+    },
     .mcpwm_port = {
         /* MCPWM0H .. MCPWM3H */
         TUYA_BOARD_PWM0_H_PIN, TUYA_BOARD_PWM1_H_PIN,
@@ -65,7 +82,26 @@ REGISTER_DEVICE(pwm1_node) = { "pwm1", &pwm_dev_ops, &s_pwm1_pd };
 
 /* Only the channels in pwm_ch get their pins muxed by dev_open(); the others
  * are added (and removed again) at run time. */
-static u8 s_pwm_added[MCPWM_MAX_NUM];
+#define TKL_PWM_MAX_CHANNEL 8u
+static u8 s_pwm_added[TKL_PWM_MAX_CHANNEL];
+
+static int jieli_wl83_timer_pwm_port(TUYA_PWM_NUM_E ch_id)
+{
+    uint32_t idx;
+    uint32_t requested = UINT32_MAX;
+
+    if (ch_id < TUYA_PWM_NUM_4 || ch_id > TUYA_PWM_NUM_7) {
+        return -1;
+    }
+    idx = (uint32_t)(ch_id - TUYA_PWM_NUM_4);
+    if (ch_id <= TUYA_PWM_NUM_5) {
+        jieli_pinmux_wl83_timer_pwm_pin_get(ch_id, &requested);
+        if (requested != UINT32_MAX) {
+            return (int)requested;
+        }
+    }
+    return s_pwm1_pd.timer_pwm_port[idx];
+}
 #else
 /* WL82 asm/pwm.h pulls vendor filesystem declarations that conflict with
  * libc. Define its public _IOW('P', n, u32) command encoding locally instead:
@@ -88,11 +124,19 @@ static u8 s_pwm_added[MCPWM_MAX_NUM];
 #define PWMCH1_H          (1U << 1)
 #define PWMCH2_H          (1U << 2)
 #define PWMCH3_H          (1U << 3)
+#define PWMCH4_H          (1U << 4)
+#define PWMCH5_H          (1U << 5)
+#define PWMCH6_H          (1U << 6)
+#define PWMCH7_H          (1U << 7)
 #define PWM_CHL_OFFSET    10U
 #define PWMCH0_L          (1U << (PWM_CHL_OFFSET + 0))
 #define PWMCH1_L          (1U << (PWM_CHL_OFFSET + 1))
 #define PWMCH2_L          (1U << (PWM_CHL_OFFSET + 2))
 #define PWMCH3_L          (1U << (PWM_CHL_OFFSET + 3))
+#define PWMCH4_L          (1U << (PWM_CHL_OFFSET + 4))
+#define PWMCH5_L          (1U << (PWM_CHL_OFFSET + 5))
+#define PWMCH6_L          (1U << (PWM_CHL_OFFSET + 6))
+#define PWMCH7_L          (1U << (PWM_CHL_OFFSET + 7))
 
 /* WL82 Timer PWM runs on TIMER2 (OUTPUT_CHANNEL2) and TIMER3 (OUTPUT_CHANNEL3).
  * Each timer output takes one arbitrary free GPIO: PH2 and PC6 by default,
@@ -146,12 +190,19 @@ static struct pwm_platform_data s_pwm1_pd = {
 };
 REGISTER_DEVICE(pwm1_node) = { "pwm1", &pwm_dev_ops, (void *)&s_pwm1_pd };
 
-static uint8_t s_wl82_pwm_attached[2];
-static uint32_t s_wl82_pwm_active_port[2];
+#define TKL_PWM_MAX_CHANNEL 10u
+
+static uint8_t s_wl82_pwm_attached[TKL_PWM_MAX_CHANNEL];
+static uint32_t s_wl82_pwm_active_port[TKL_PWM_MAX_CHANNEL];
 
 static uint32_t jieli_wl82_pwm_port(TUYA_PWM_NUM_E ch_id)
 {
-    uint32_t requested = jieli_pinmux_wl82_pwm_pin_get(ch_id);
+    uint32_t requested;
+
+    if (ch_id >= TUYA_PWM_NUM_2) {
+        return 0u;
+    }
+    requested = jieli_pinmux_wl82_pwm_pin_get(ch_id);
     if (requested != UINT32_MAX) {
         return requested;
     }
@@ -166,8 +217,8 @@ static uint32_t jieli_wl82_pwm_port(TUYA_PWM_NUM_E ch_id)
  *
  *   wl82  pwm_platform_data {treg, creg, duty(float), deathtime, point_bit,
  *                            port, pwm_ch, freq}
- *         The vendor's own example states the constraint plainly:
- *         "初始化之后，只支持单通道选择" - after open, only ONE channel group.
+ *         The vendor's own example notes that after open, only one channel
+ *         group is selected per ioctl.
  *         The complementary pair PWMCHx_H|PWMCHx_L is how a channel is driven.
  *
  *   wl83  pwm_platform_data {timer_pwm_port[], mcpwm_port[], pwm_config{...},
@@ -185,10 +236,8 @@ static TUYA_PWM_BASE_CFG_T s_pwm_cfg[TUYA_PWM_NUM_MAX];
 static uint8_t s_pwm_inited[TUYA_PWM_NUM_MAX];
 static uint8_t s_pwm_running[TUYA_PWM_NUM_MAX];
 
-/* Only the channel groups each chip exposes: four complementary pairs on WL83,
- * one timer output on WL82. The TKL enum goes to eleven, so the tail is refused
- * rather than mapped to a channel the vendor has no register for. */
-#define TKL_PWM_MAX_CHANNEL 4u
+/* Eight channels on WL83 (4 MCPWM + 4 Timer PWM) and ten on WL82 (2 Timer PWM
+ * + 8 MCPWM). */
 
 /* TUYA_PWM_BASE_CFG_T defines duty as one part of cycle. Callers that leave
  * cycle at zero are using the 0-10000 scale several of the shared examples are
@@ -208,12 +257,24 @@ static uint32_t jieli_pwm_channel_bit(TUYA_PWM_NUM_E ch_id)
     case TUYA_PWM_NUM_1: return PWMCH1_H | PWMCH1_L;
     case TUYA_PWM_NUM_2: return PWMCH2_H | PWMCH2_L;
     case TUYA_PWM_NUM_3: return PWMCH3_H | PWMCH3_L;
+    case TUYA_PWM_NUM_4: return PWM_TIMER2_OPCH;
+    case TUYA_PWM_NUM_5: return PWM_TIMER3_OPCH;
+    case TUYA_PWM_NUM_6: return PWM_TIMER4_OPCH;
+    case TUYA_PWM_NUM_7: return PWM_TIMER5_OPCH;
     default:             return 0u;
     }
 #else
     switch (ch_id) {
     case TUYA_PWM_NUM_0: return PWM_TIMER2_OPCH2;
     case TUYA_PWM_NUM_1: return PWM_TIMER3_OPCH3;
+    case TUYA_PWM_NUM_2: return PWMCH0_H | PWMCH0_L;
+    case TUYA_PWM_NUM_3: return PWMCH1_H | PWMCH1_L;
+    case TUYA_PWM_NUM_4: return PWMCH2_H | PWMCH2_L;
+    case TUYA_PWM_NUM_5: return PWMCH3_H | PWMCH3_L;
+    case TUYA_PWM_NUM_6: return PWMCH4_H | PWMCH4_L;
+    case TUYA_PWM_NUM_7: return PWMCH5_H | PWMCH5_L;
+    case TUYA_PWM_NUM_8: return PWMCH6_H | PWMCH6_L;
+    case TUYA_PWM_NUM_9: return PWMCH7_H | PWMCH7_L;
     default:             return 0u;
     }
 #endif
@@ -225,18 +286,20 @@ static int jieli_pwm_valid(TUYA_PWM_NUM_E ch_id)
            jieli_pwm_channel_bit(ch_id) != 0u;
 }
 
-/* Only channels with a complete board-level H/L pin pair are exposed by the
- * selected chip's registered pwm1 device. */
+/* Only channels with a complete pin configuration are exposed. */
 static int jieli_pwm_channel_has_pins(TUYA_PWM_NUM_E ch_id)
 {
 #if defined(JIELI_SELECTED_CHIP_WL83)
-    return ch_id < TKL_PWM_MAX_CHANNEL;
+    if (ch_id <= TUYA_PWM_NUM_3) {
+        return 1;
+    }
+    return jieli_wl83_timer_pwm_port(ch_id) >= 0;
 #else
-    return ch_id == TUYA_PWM_NUM_0 || ch_id == TUYA_PWM_NUM_1;
+    return ch_id < TKL_PWM_MAX_CHANNEL;
 #endif
 }
 
-static OPERATE_RET jieli_pwm_cfg_validate(const TUYA_PWM_BASE_CFG_T *cfg)
+static OPERATE_RET jieli_pwm_cfg_validate(TUYA_PWM_NUM_E ch_id, const TUYA_PWM_BASE_CFG_T *cfg)
 {
     if (cfg == NULL || cfg->frequency == 0u || cfg->duty > jieli_pwm_cycle(cfg)) {
         return OPRT_INVALID_PARM;
@@ -249,10 +312,12 @@ static OPERATE_RET jieli_pwm_cfg_validate(const TUYA_PWM_BASE_CFG_T *cfg)
     }
 #if !defined(JIELI_SELECTED_CHIP_WL83)
     /* The WL82 timer output has no inversion: the driver accepts REVDIRC for
-     * it and changes nothing. */
-    if (cfg->polarity == TUYA_PWM_NEGATIVE) {
+     * it and changes nothing. WL82 MCPWM (TUYA_PWM_NUM_2..9) supports both. */
+    if (ch_id <= TUYA_PWM_NUM_1 && cfg->polarity == TUYA_PWM_NEGATIVE) {
         return OPRT_NOT_SUPPORTED;
     }
+#else
+    (void)ch_id;
 #endif
     return OPRT_OK;
 }
@@ -289,8 +354,13 @@ static void jieli_pwm_channel_pd(TUYA_PWM_NUM_E ch_id, const TUYA_PWM_BASE_CFG_T
         pd->timer_pwm_port[i] = -1;
     }
     for (i = 0u; i < MCPWM_MAX_NUM * 2u; i++) {
-        pd->mcpwm_port[i] = (i == (uint32_t)ch_id || i == MCPWM_MAX_NUM + (uint32_t)ch_id)
-                            ? s_pwm1_pd.mcpwm_port[i] : -1;
+        pd->mcpwm_port[i] = -1;
+    }
+    if (ch_id <= TUYA_PWM_NUM_3) {
+        pd->mcpwm_port[(uint32_t)ch_id] = s_pwm1_pd.mcpwm_port[(uint32_t)ch_id];
+        pd->mcpwm_port[MCPWM_MAX_NUM + (uint32_t)ch_id] = s_pwm1_pd.mcpwm_port[MCPWM_MAX_NUM + (uint32_t)ch_id];
+    } else {
+        pd->timer_pwm_port[(uint32_t)(ch_id - TUYA_PWM_NUM_4)] = jieli_wl83_timer_pwm_port(ch_id);
     }
     pd->pwm_config.pwm_ch = jieli_pwm_channel_bit(ch_id);
     pd->pwm_config.freq = cfg->frequency;
@@ -343,7 +413,7 @@ OPERATE_RET tkl_pwm_init(TUYA_PWM_NUM_E ch_id, const TUYA_PWM_BASE_CFG_T *cfg)
         return OPRT_NOT_SUPPORTED;
     }
     {
-        OPERATE_RET rt = jieli_pwm_cfg_validate(cfg);
+        OPERATE_RET rt = jieli_pwm_cfg_validate(ch_id, cfg);
         if (rt != OPRT_OK) return rt;
     }
 
@@ -533,7 +603,7 @@ OPERATE_RET tkl_pwm_deinit(TUYA_PWM_NUM_E ch_id)
     if (s_pwm_handle != NULL) {
 #if defined(JIELI_SELECTED_CHIP_WL83)
         /* A channel added at run time has to be removed before dev_close(). */
-        for (i = 0; i < MCPWM_MAX_NUM; i++) {
+        for (i = 0; i < TKL_PWM_MAX_CHANNEL; i++) {
             if (s_pwm_added[i]) {
                 struct pwm_platform_data pd;
 
@@ -543,7 +613,7 @@ OPERATE_RET tkl_pwm_deinit(TUYA_PWM_NUM_E ch_id)
             }
         }
 #else
-        for (i = 0; i < 2u; i++) {
+        for (i = 0; i < TKL_PWM_MAX_CHANNEL; i++) {
             if (s_wl82_pwm_attached[i]) {
                 struct pwm_platform_data pd;
 
@@ -644,7 +714,7 @@ OPERATE_RET tkl_pwm_polarity_set(TUYA_PWM_NUM_E ch_id, TUYA_PWM_POLARITY_E polar
     {
         struct pwm_platform_data pd;
 
-        if (polarity == TUYA_PWM_NEGATIVE) {
+        if (ch_id <= TUYA_PWM_NUM_1 && polarity == TUYA_PWM_NEGATIVE) {
             return OPRT_NOT_SUPPORTED;
         }
         pd.treg = NULL;
@@ -673,7 +743,7 @@ OPERATE_RET tkl_pwm_info_set(TUYA_PWM_NUM_E ch_id, const TUYA_PWM_BASE_CFG_T *cf
         return OPRT_INVALID_PARM;
     }
     {
-        OPERATE_RET rt = jieli_pwm_cfg_validate(cfg);
+        OPERATE_RET rt = jieli_pwm_cfg_validate(ch_id, cfg);
         TUYA_PWM_BASE_CFG_T old;
         if (rt != OPRT_OK) return rt;
         old = s_pwm_cfg[ch_id];

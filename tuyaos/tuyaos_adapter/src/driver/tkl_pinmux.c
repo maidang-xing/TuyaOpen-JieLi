@@ -86,9 +86,11 @@ static int jieli_spi_pins_owned(uint32_t pin, uint32_t owner_port, uint32_t owne
             }
         }
     }
-    for (index = 0u; index < 3u; index++) {
-        if (index != owner_index && s_spi_pins[owner_port][index] == pin) {
-            return 1;
+    if (owner_port < JIELI_SPI_PORTS) {
+        for (index = 0u; index < 3u; index++) {
+            if (index != owner_index && s_spi_pins[owner_port][index] == pin) {
+                return 1;
+            }
         }
     }
     return 0;
@@ -127,26 +129,87 @@ static int jieli_spi_pin_index(TUYA_PIN_FUNC_E pin_func, uint32_t *port, uint32_
     }
 }
 
+/* WL83 Timer2/Timer3 PWM channels (TUYA_PWM_NUM_4 / TUYA_PWM_NUM_5) latch
+ * their output pins inside pwm dev_open(), so hold requested pins until init. */
+#define JIELI_WL83_TIMER_PWM_PINS 2u
+static uint32_t s_wl83_timer_pwm_pins[JIELI_WL83_TIMER_PWM_PINS] = {
+    UINT32_MAX,
+    UINT32_MAX,
+};
+
+void jieli_pinmux_wl83_timer_pwm_pin_get(TUYA_PWM_NUM_E port, uint32_t *pin)
+{
+    uint32_t idx;
+
+    if (pin == NULL) {
+        return;
+    }
+    *pin = UINT32_MAX;
+    if (port < TUYA_PWM_NUM_4 || port > TUYA_PWM_NUM_5) {
+        return;
+    }
+    idx = (uint32_t)(port - TUYA_PWM_NUM_4);
+    spin_lock(&s_pinmux_lock);
+    *pin = s_wl83_timer_pwm_pins[idx];
+    spin_unlock(&s_pinmux_lock);
+}
+
+static int jieli_wl83_timer_pwm_pin_index(TUYA_PIN_FUNC_E pin_func, uint32_t *index)
+{
+    switch (pin_func) {
+    case TUYA_PWM4: *index = 0u; return 0;
+    case TUYA_PWM5: *index = 1u; return 0;
+    default: return -1;
+    }
+}
+
+static int jieli_wl83_timer_pwm_pins_owned(uint32_t pin, uint32_t owner_index)
+{
+    uint32_t index;
+
+    for (index = 0u; index < JIELI_WL83_TIMER_PWM_PINS; index++) {
+        if (index != owner_index && s_wl83_timer_pwm_pins[index] == pin) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int jieli_wl83_timer_pwm_pins_release(uint32_t pin)
+{
+    uint32_t index;
+    int released = 0;
+
+    for (index = 0u; index < JIELI_WL83_TIMER_PWM_PINS; index++) {
+        if (s_wl83_timer_pwm_pins[index] == pin) {
+            s_wl83_timer_pwm_pins[index] = UINT32_MAX;
+            released = 1;
+        }
+    }
+    return released;
+}
+
 static int tkl_pinmux_lookup(TUYA_PIN_FUNC_E pin_func, gpio_function_t *fn)
 {
     switch (pin_func) {
-    /* IIC - wl83 has IIC0..2, Tuya names IIC0..5. */
+    /* IIC - wl83 has HW IIC0..2, Tuya names IIC0..5. */
     case TUYA_IIC0_SCL: *fn = GPIO_FUNC_IIC0_SCL; return 0;
     case TUYA_IIC0_SDA: *fn = GPIO_FUNC_IIC0_SDA; return 0;
     case TUYA_IIC1_SCL: *fn = GPIO_FUNC_IIC1_SCL; return 0;
     case TUYA_IIC1_SDA: *fn = GPIO_FUNC_IIC1_SDA; return 0;
-    /* IIC2 uses the SDK software-IIC bit-bang device. Its pins come from
-     * static board data, not gpio_enable_function(). */
+    case TUYA_IIC2_SCL: *fn = GPIO_FUNC_IIC2_SCL; return 0;
+    case TUYA_IIC2_SDA: *fn = GPIO_FUNC_IIC2_SDA; return 0;
 
     /* UART TX/RX routes exposed by this adapter. */
     case TUYA_UART0_TX: *fn = GPIO_FUNC_UART0_TX; return 0;
     case TUYA_UART0_RX: *fn = GPIO_FUNC_UART0_RX; return 0;
-    /* WL83 exposes logical UART1 as SDK device uart2. The SDK UART examples
-     * select a function from the numeric suffix of the device name. */
+    /* WL83 exposes logical UART1..3 as SDK devices uart2..4. */
     case TUYA_UART1_TX: *fn = GPIO_FUNC_UART2_TX; return 0;
     case TUYA_UART1_RX: *fn = GPIO_FUNC_UART2_RX; return 0;
-    /* This adapter registers only logical UART0 and UART1; unsupported TKL
-     * ports must not claim a WL83 function without a matching device route. */
+    case TUYA_UART2_TX: *fn = GPIO_FUNC_UART3_TX; return 0;
+    case TUYA_UART2_RX: *fn = GPIO_FUNC_UART3_RX; return 0;
+    case TUYA_UART3_TX: *fn = GPIO_FUNC_UART4_TX; return 0;
+    case TUYA_UART3_RX: *fn = GPIO_FUNC_UART4_RX; return 0;
 
     /* SPI clock and data lines. The SDK names the data pins DA0/DA1 in the
      * same order as d2/d3 below them, so DA0 is DI and DA1 is DO. The request
@@ -182,6 +245,8 @@ static int tkl_uart_functions(TUYA_UART_NUM_E port, gpio_function_t *tx, gpio_fu
     switch (port) {
     case TUYA_UART_NUM_0: *tx = GPIO_FUNC_UART0_TX; *rx = GPIO_FUNC_UART0_RX; return 0;
     case TUYA_UART_NUM_1: *tx = GPIO_FUNC_UART2_TX; *rx = GPIO_FUNC_UART2_RX; return 0;
+    case TUYA_UART_NUM_2: *tx = GPIO_FUNC_UART3_TX; *rx = GPIO_FUNC_UART3_RX; return 0;
+    case TUYA_UART_NUM_3: *tx = GPIO_FUNC_UART4_TX; *rx = GPIO_FUNC_UART4_RX; return 0;
     default: return -1;
     }
 }
@@ -214,6 +279,7 @@ static OPERATE_RET jieli_pinmux_iic_apply_unlocked(TUYA_I2C_NUM_E port)
     switch (port) {
     case TUYA_I2C_NUM_0: scl = GPIO_FUNC_IIC0_SCL; sda = GPIO_FUNC_IIC0_SDA; break;
     case TUYA_I2C_NUM_1: scl = GPIO_FUNC_IIC1_SCL; sda = GPIO_FUNC_IIC1_SDA; break;
+    case TUYA_I2C_NUM_2: scl = GPIO_FUNC_IIC2_SCL; sda = GPIO_FUNC_IIC2_SDA; break;
     default:
         return port >= TUYA_I2C_NUM_MAX ? OPRT_INVALID_PARM : OPRT_NOT_SUPPORTED;
     }
@@ -507,11 +573,13 @@ static OPERATE_RET tkl_io_pinmux_config_unlocked(TUYA_PIN_NAME_E pin, TUYA_PIN_F
         gpio_function_t fn;
         uint32_t spi_port = 0u;
         uint32_t spi_index = 0u;
+        uint32_t pwm_index = 0u;
 
         /* TUYA_GPIO releases a previously claimed peripheral function. */
         if (pin_func == TUYA_GPIO) {
             if (!s_pin_claimed[pin]) {
                 (void)jieli_spi_pins_release((uint32_t)pin);
+                (void)jieli_wl83_timer_pwm_pins_release((uint32_t)pin);
                 return OPRT_OK; /* nothing else to release */
             }
             if (gpio_disable_function((unsigned int)pin, s_pin_fn[pin], 1) != 0) {
@@ -523,7 +591,8 @@ static OPERATE_RET tkl_io_pinmux_config_unlocked(TUYA_PIN_NAME_E pin, TUYA_PIN_F
 
         if (jieli_spi_pin_index(pin_func, &spi_port, &spi_index) == 0) {
             if (s_pin_claimed[pin] ||
-                jieli_spi_pins_owned((uint32_t)pin, spi_port, spi_index)) {
+                jieli_spi_pins_owned((uint32_t)pin, spi_port, spi_index) ||
+                jieli_wl83_timer_pwm_pins_owned((uint32_t)pin, UINT32_MAX)) {
                 return OPRT_INVALID_PARM;
             }
 #if defined(CONFIG_ENABLE_SPI)
@@ -536,10 +605,22 @@ static OPERATE_RET tkl_io_pinmux_config_unlocked(TUYA_PIN_NAME_E pin, TUYA_PIN_F
             return OPRT_OK;
         }
 
+        if (jieli_wl83_timer_pwm_pin_index(pin_func, &pwm_index) == 0) {
+            if (s_pin_claimed[pin] ||
+                jieli_spi_pins_owned((uint32_t)pin, JIELI_SPI_PORTS, 0u) ||
+                jieli_wl83_timer_pwm_pins_owned((uint32_t)pin, pwm_index)) {
+                return OPRT_INVALID_PARM;
+            }
+            s_wl83_timer_pwm_pins[pwm_index] = (uint32_t)pin;
+            return OPRT_OK;
+        }
+
         if (tkl_pinmux_lookup(pin_func, &fn) != 0) {
             return OPRT_NOT_SUPPORTED;
         }
-        if (s_pin_claimed[pin] && s_pin_fn[pin] != fn) {
+        if ((s_pin_claimed[pin] && s_pin_fn[pin] != fn) ||
+            jieli_spi_pins_owned((uint32_t)pin, JIELI_SPI_PORTS, 0u) ||
+            jieli_wl83_timer_pwm_pins_owned((uint32_t)pin, UINT32_MAX)) {
             return OPRT_INVALID_PARM;
         }
         if (gpio_enable_function((unsigned int)pin, fn, 1) != 0) {

@@ -418,15 +418,30 @@ OPERATE_RET tkl_pwm_init(TUYA_PWM_NUM_E ch_id, const TUYA_PWM_BASE_CFG_T *cfg)
     }
 
     if (s_pwm_handle == NULL) {
-#if !defined(JIELI_SELECTED_CHIP_WL83)
-        uint32_t port = jieli_wl82_pwm_port(ch_id);
-        jieli_wl82_pwm_fill_pd(ch_id, cfg, port, &s_pwm1_pd);
-#endif
+#if defined(JIELI_SELECTED_CHIP_WL83)
+        struct pwm_platform_data init_pd;
+
+        jieli_pwm_channel_pd(ch_id, cfg, &init_pd);
+        s_pwm1_pd.pwm_config = init_pd.pwm_config;
+        for (uint32_t j = 0u; j < TIME_PWM_MAX; j++) {
+            s_pwm1_pd.timer_pwm_port[j] = init_pd.timer_pwm_port[j];
+        }
         s_pwm_handle = dev_open("pwm1", NULL);
         if (s_pwm_handle == NULL) {
             return OPRT_NOT_SUPPORTED;
         }
-#if !defined(JIELI_SELECTED_CHIP_WL83)
+        s_pwm_added[ch_id] = 1u;
+        {
+            pwm_config_t pc = init_pd.pwm_config;
+            (void)dev_ioctl(s_pwm_handle, IOCTL_PWM_SET_STOP, (u32)(uintptr_t)&pc);
+        }
+#else
+        uint32_t port = jieli_wl82_pwm_port(ch_id);
+        jieli_wl82_pwm_fill_pd(ch_id, cfg, port, &s_pwm1_pd);
+        s_pwm_handle = dev_open("pwm1", NULL);
+        if (s_pwm_handle == NULL) {
+            return OPRT_NOT_SUPPORTED;
+        }
         s_wl82_pwm_attached[ch_id] = 1u;
         s_wl82_pwm_active_port[ch_id] = port;
         /* dev_open() immediately starts output; hold stopped until tkl_pwm_start(). */
@@ -435,8 +450,7 @@ OPERATE_RET tkl_pwm_init(TUYA_PWM_NUM_E ch_id, const TUYA_PWM_BASE_CFG_T *cfg)
     }
 
 #if defined(JIELI_SELECTED_CHIP_WL83)
-    if (!s_pwm_added[ch_id] &&
-        !(s_pwm1_pd.pwm_config.pwm_ch & jieli_pwm_channel_bit(ch_id))) {
+    if (!s_pwm_added[ch_id]) {
         struct pwm_platform_data pd;
 
         jieli_pwm_channel_pd(ch_id, cfg, &pd);
@@ -581,7 +595,15 @@ OPERATE_RET tkl_pwm_deinit(TUYA_PWM_NUM_E ch_id)
     if (s_pwm_inited[ch_id]) {
         OPERATE_RET rt = tkl_pwm_stop(ch_id);
         if (rt != OPRT_OK) return rt;
-#if !defined(JIELI_SELECTED_CHIP_WL83)
+#if defined(JIELI_SELECTED_CHIP_WL83)
+        if (s_pwm_handle != NULL && s_pwm_added[ch_id]) {
+            struct pwm_platform_data pd;
+
+            jieli_pwm_channel_pd(ch_id, &s_pwm_cfg[ch_id], &pd);
+            (void)dev_ioctl(s_pwm_handle, IOCTL_PWM_SET_REMOV_CHANNEL, (u32)(uintptr_t)&pd);
+            s_pwm_added[ch_id] = 0u;
+        }
+#else
         if (s_pwm_handle != NULL && s_wl82_pwm_attached[ch_id]) {
             struct pwm_platform_data pd;
 

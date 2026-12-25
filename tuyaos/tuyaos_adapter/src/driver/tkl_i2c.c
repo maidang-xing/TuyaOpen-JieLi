@@ -40,10 +40,10 @@
 #define TUYA_BOARD_IIC2_SDA_PIN IO_PORTA_03
 #endif
 #ifndef TUYA_BOARD_IIC3_SCL_PIN
-#define TUYA_BOARD_IIC3_SCL_PIN IO_PORTA_02
+#define TUYA_BOARD_IIC3_SCL_PIN (-1)
 #endif
 #ifndef TUYA_BOARD_IIC3_SDA_PIN
-#define TUYA_BOARD_IIC3_SDA_PIN IO_PORTA_03
+#define TUYA_BOARD_IIC3_SDA_PIN (-1)
 #endif
 
 HW_IIC1_PLATFORM_DATA_BEGIN(s_iic1_pd)
@@ -383,7 +383,14 @@ OPERATE_RET tkl_i2c_init(TUYA_I2C_NUM_E port, const TUYA_IIC_BASE_CFG_T *cfg)
         return OPRT_INVALID_PARM;
     }
     name = jieli_i2c_device_name(port);
-    if (name == NULL) return OPRT_NOT_SUPPORTED;
+    if (name == NULL) {
+        return OPRT_NOT_SUPPORTED;
+    }
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    if (port == TUYA_I2C_NUM_3 && (TUYA_BOARD_IIC3_SCL_PIN < 0 || TUYA_BOARD_IIC3_SDA_PIN < 0)) {
+        return OPRT_NOT_SUPPORTED;
+    }
+#endif
     if (cfg->role != TUYA_IIC_MODE_MASTER) {
         return OPRT_NOT_SUPPORTED;
     }

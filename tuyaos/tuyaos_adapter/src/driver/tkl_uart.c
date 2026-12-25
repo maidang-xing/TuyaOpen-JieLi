@@ -446,6 +446,22 @@ OPERATE_RET tkl_uart_init(TUYA_UART_NUM_E port_id, TUYA_UART_BASE_CFG_T *cfg)
         return OPRT_COM_ERROR;
     }
     if (s_uart_handles[port_id] != NULL) {
+#if defined(JIELI_SELECTED_CHIP_WL83)
+        struct uart_platform_data *pd = jieli_wl83_uart_pd(port_id);
+        if (pd != NULL) {
+            uint8_t want_parity = UART_PARITY_DISABLE;
+            uint8_t want_flow = (cfg->flowctrl == TUYA_UART_FLOWCTRL_RTSCTS) ? 1u : 0u;
+            if (cfg->parity == TUYA_UART_PARITY_TYPE_ODD) {
+                want_parity = UART_PARITY_ODD;
+            } else if (cfg->parity == TUYA_UART_PARITY_TYPE_EVEN) {
+                want_parity = UART_PARITY_EVEN;
+            }
+            if (pd->parity != want_parity || pd->flow_ctl_enable != want_flow) {
+                jieli_uart_unlock((uint8_t)port_id);
+                return OPRT_NOT_SUPPORTED;
+            }
+        }
+#endif
         /* Re-init applies the requested baud instead of claiming a changed
          * configuration succeeded while leaving the old baud in place. */
         OPERATE_RET ret = dev_ioctl(s_uart_handles[port_id],
@@ -615,6 +631,14 @@ void tkl_uart_rx_irq_cb_reg(TUYA_UART_NUM_E port_id, TUYA_UART_IRQ_CB rx_cb)
      * notification stays unwired on that chip. */
     s_uart_rx_cb[port_id] = rx_cb;
     if (rx_cb == NULL || s_uart_handles[port_id] == NULL) {
+        s_uart_rx_active[port_id] = 0u;
+        if (s_uart_handles[port_id] != NULL) {
+            (void)dev_ioctl(s_uart_handles[port_id],
+                            jieli_uart_ioctl(JIELI_UART_IOCTL_SET_IRQ_EVENT_CB), 0u);
+        }
+        if (s_uart_rx_sem[port_id] != NULL) {
+            (void)tkl_semaphore_post(s_uart_rx_sem[port_id]);
+        }
         jieli_uart_unlock((uint8_t)port_id);
         return;
     }
@@ -643,6 +667,7 @@ void tkl_uart_rx_irq_cb_reg(TUYA_UART_NUM_E port_id, TUYA_UART_IRQ_CB rx_cb)
 #else
     s_uart_rx_cb[port_id] = rx_cb;
     if (rx_cb == NULL || s_uart_handles[port_id] == NULL) {
+        s_uart_rx_active[port_id] = 0u;
         jieli_uart_unlock((uint8_t)port_id);
         return;
     }

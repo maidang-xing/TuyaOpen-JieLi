@@ -45,7 +45,15 @@ static const uint32_t s_inner_ch[JIELI_ADC_INNER_CHANNEL_COUNT] = {
 };
 #endif
 
-#if !defined(JIELI_SELECTED_CHIP_WL83)
+#if defined(JIELI_SELECTED_CHIP_WL83)
+/* ADC_IO_CH_PD00..ADC_IO_CH_DM in channel order from asm/adc_api.h. */
+static const int16_t s_ch_pin[JIELI_ADC_EXTERNAL_CHANNEL_COUNT] = {
+    IO_PORTD_00, IO_PORTD_01, IO_PORTD_06, IO_PORTD_07,
+    IO_PORTD_08, IO_PORTD_09, IO_PORTD_10, IO_PORTE_04,
+    IO_PORTE_05, IO_PORTE_06, IO_PORTE_07, IO_PORTE_08,
+    IO_PORTE_09, IO_PORTC_13, -1,          -1,
+};
+#else
 /* AD_CH_PA07..AD_CH_PH03 in channel order, then the two USB pins (DM/DP) which
  * have no GPIO pad to reconfigure. Kept in the vendor's own pin names so the
  * table can be checked against asm/adc_api.h line by line. */
@@ -54,20 +62,15 @@ static const int16_t s_ch_pin[JIELI_ADC_EXTERNAL_CHANNEL_COUNT] = {
     IO_PORTB_07, IO_PORTC_00, IO_PORTC_01, IO_PORTC_09, IO_PORTC_10,
     IO_PORTH_00, IO_PORTH_03, -1,            -1,
 };
+#endif
 
 /* Put the pad into the analogue function and drop the internal pulls.
  *
- * The vendor key driver does exactly this (gpio_set_die(pin, 0), input
+ * The vendor key/adc drivers do this (gpio_set_die(pin, 0), input
  * direction, both pulls off when the board supplies the divider's pull-up
- * externally, which the AC79 devkit does). Without it the ADC samples through
- * the digital gate with the internal pull-up in parallel: a key press only
- * moved the reading from 1023 to ~991..1015 instead of the ladder's ~892, i.e.
- * outside the button window, so the TDL debounce discarded every press and the
- * key did nothing. Measured after the fix: idle 1023, press 892 (held samples
- * every 10 ms), matching the vendor ADKEY table's ADC_07 value.
- *
- * Order matters: this runs *after* adc_add_sample_ch(), as the vendor's own
- * key driver does, because adding the channel is what re-enters the pad setup.
+ * externally). Without it the ADC samples through the digital gate with the
+ * internal pull-up in parallel: a key press only moved the reading from 1023
+ * to ~991..1015 instead of the ladder's ~892, i.e. outside the button window.
  */
 static void jieli_adc_pin_analog(uint8_t channel)
 {
@@ -85,7 +88,6 @@ static void jieli_adc_pin_analog(uint8_t channel)
     (void)gpio_set_pull_down((u32)pin, 0);
     (void)gpio_set_pull_up((u32)pin, 0);
 }
-#endif
 
 static uint16_t s_port_mask[JIELI_ADC_PORT_COUNT];
 static TUYA_ADC_TYPE_E s_port_type[JIELI_ADC_PORT_COUNT];
@@ -256,14 +258,15 @@ OPERATE_RET tkl_adc_init(TUYA_ADC_NUM_E port_num, TUYA_ADC_BASE_CFG_T *cfg)
         }
 
         vendor_ch = (cfg->type == TUYA_ADC_INNER_SAMPLE_VOL) ? s_inner_ch[channel] : channel;
+#if defined(JIELI_SELECTED_CHIP_WL83)
+        if (cfg->type == TUYA_ADC_EXTERNAL_SAMPLE_VOL) {
+            jieli_adc_pin_analog(channel);
+        }
+#endif
         /* adc_init() belongs to board startup; reinitializing it clears this shared queue.
          *
-         * The pad is set up *after* the channel is added: the vendor's own key
-         * driver does it in that order (adc_add_sample_ch(), then gpio_set_die
-         * and the pulls), because adding the channel is what switches the pad
-         * into the sampling path. Configuring it first let the add step put
-         * the internal pull-up back, which lifted a key press from the
-         * ladder's ~892 counts to ~1015 - outside the button window. */
+         * On WL82 the pad is set up *after* the channel is added, matching the
+         * vendor key driver; on WL83 adc_test.c configures the pad before adding. */
         queue_index = adc_add_sample_ch(vendor_ch);
 #if !defined(JIELI_SELECTED_CHIP_WL83)
         if (cfg->type == TUYA_ADC_EXTERNAL_SAMPLE_VOL) {

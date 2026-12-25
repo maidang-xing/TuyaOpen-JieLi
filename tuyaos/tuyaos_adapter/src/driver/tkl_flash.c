@@ -14,6 +14,36 @@
  * `(JIELI_TUYAOPEN_BASE + 0x offset)`; the parser resolves one level of the
  * latter, so moving the whole span is a one-line change.
  */
+/*
+ * JieLi Flash Layout Summary (configurable via Kconfig: CONFIG_JIELI_*)
+ *
+ * Dual-Bank A/B OTA layout (CONFIG_JIELI_BOARD_DUAL_BANK=y; 8 MiB default):
+ * +------------------+-------------------+------------------+-----------------------------+
+ * | Region           | Default Start     | Default Size     | Notes                       |
+ * +------------------+-------------------+------------------+-----------------------------+
+ * | Boot + App BankA | 0x00000000        | 0x0037C000       | Active / Bank A (starts     |
+ * |                  |                   |                  | after boot header 0x20020)  |
+ * | App Bank B       | 0x0037C000        | 0x0037C000       | Inactive OTA bank           |
+ * | SDK VM           | 0x006F8000        | 0x00008000       | 32 KiB vendor VM            |
+ * | KV_KEY           | 0x00700000 (BASE) | 0x00001000       | TuyaOpen KV key (4 KiB)     |
+ * | KV_DATA          | 0x00701000        | 0x00010000       | TuyaOpen KV data (64 KiB)   |
+ * | UF               | 0x00711000        | 0x00080000       | TuyaOpen UF FS (512 KiB)    |
+ * | RCD              | 0x00791000        | 0x00030000       | TuyaOpen RCD (192 KiB)      |
+ * | USER0            | 0x007C1000        | 0x00010000       | TuyaOpen USER0 (64 KiB)     |
+ * | BTIF / USER      | AUTO (top)        | vendor-managed   | Placed by isd_config_rule.c |
+ * +------------------+-------------------+------------------+-----------------------------+
+ *
+ * Flash size presets (TuyaOpen 5-partition span = 0x000D1000 = 836 KiB):
+ * -  2 MiB: BASE=0x00120000 -> Dual-bank ~560 KiB/bank (trim UF/RCD if needed)
+ * -  4 MiB: BASE=0x00300000 -> Dual-bank  0x17C000 (~1.48 MiB/bank)
+ * -  8 MiB: BASE=0x00700000 -> Dual-bank  0x37C000 (~3.48 MiB/bank, default)
+ * - 16 MiB: BASE=0x00F00000 -> Dual-bank  0x77C000 (~7.48 MiB/bank)
+ *
+ * Note: JieLi only supports A/B dual-bank OTA (single-bank OTA is not
+ * supported; tkl_ota_* returns OPRT_NOT_SUPPORTED when DUAL_BANK=n).
+ * board_config.py reads Kconfig and reserves [BASE, BASE + span) with OPT=1 in
+ * cpu/<chip>/tools/isd_config_rule.c so USB flashing preserves TuyaOpen data.
+ */
 #if defined(CONFIG_JIELI_BOARD_FLASH_MIB)
 #define JIELI_FLASH_SIZE       ((uint32_t)CONFIG_JIELI_BOARD_FLASH_MIB * 1024U * 1024U)
 #elif defined(JIELI_BOARD_FLASH_MIB)

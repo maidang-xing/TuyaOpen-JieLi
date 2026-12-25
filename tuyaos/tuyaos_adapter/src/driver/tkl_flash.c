@@ -14,35 +14,52 @@
  * `(JIELI_TUYAOPEN_BASE + 0x offset)`; the parser resolves one level of the
  * latter, so moving the whole span is a one-line change.
  */
-#if defined(JIELI_BOARD_FLASH_MIB)
+#if defined(CONFIG_JIELI_BOARD_FLASH_MIB)
+#define JIELI_FLASH_SIZE       ((uint32_t)CONFIG_JIELI_BOARD_FLASH_MIB * 1024U * 1024U)
+#elif defined(JIELI_BOARD_FLASH_MIB)
 #define JIELI_FLASH_SIZE       ((uint32_t)JIELI_BOARD_FLASH_MIB * 1024U * 1024U)
 #else
 #define JIELI_FLASH_SIZE       (8U * 1024U * 1024U)
 #endif
 #define JIELI_FLASH_BLOCK      0x00001000U
 #define JIELI_FLASH_BOUNCE     256U
-/* The span starts at 7 MiB so the vendor dual-bank layout has room for two
- * application banks below it; the downloader splits (base - boot - VM) in half
- * and refuses an image that does not fit, so the base is what sizes the banks.
- * Measured on the AC79 devkit with the guided-UI image (3.12 MiB) at 8 MiB
- * flash: banks are 0x37C000 each (0x000020..0x37C000 and 0x37C000..0x6F8000),
- * VM 32 KiB at 0x6F8000, then this span, then the AUTO-placed BTIF/USER areas.
- * A single-bank build can put the base lower; every partition below moves with
- * it, and moving it once costs the provisioning data stored in KV.
- * Nothing in the tree consumes TUYA_FLASH_TYPE_RCD. */
+
+#if defined(CONFIG_JIELI_TUYAOPEN_BASE)
+#define JIELI_TUYAOPEN_BASE    ((uint32_t)CONFIG_JIELI_TUYAOPEN_BASE)
+#else
 #define JIELI_TUYAOPEN_BASE    0x00700000U
-#define JIELI_KV_KEY_START     (JIELI_TUYAOPEN_BASE + 0x00000000U)
+#endif
+#if defined(CONFIG_JIELI_KV_KEY_SIZE)
+#define JIELI_KV_KEY_SIZE      ((uint32_t)CONFIG_JIELI_KV_KEY_SIZE)
+#else
 #define JIELI_KV_KEY_SIZE      0x00001000U
-#define JIELI_KV_DATA_START    (JIELI_TUYAOPEN_BASE + 0x00001000U)
+#endif
+#if defined(CONFIG_JIELI_KV_DATA_SIZE)
+#define JIELI_KV_DATA_SIZE     ((uint32_t)CONFIG_JIELI_KV_DATA_SIZE)
+#else
 #define JIELI_KV_DATA_SIZE     0x00010000U
-#define JIELI_UF_START         (JIELI_TUYAOPEN_BASE + 0x00011000U)
+#endif
+#if defined(CONFIG_JIELI_UF_SIZE)
+#define JIELI_UF_SIZE          ((uint32_t)CONFIG_JIELI_UF_SIZE)
+#else
 #define JIELI_UF_SIZE          0x00080000U
-#define JIELI_RCD_START        (JIELI_TUYAOPEN_BASE + 0x00091000U)
+#endif
+#if defined(CONFIG_JIELI_RCD_SIZE)
+#define JIELI_RCD_SIZE         ((uint32_t)CONFIG_JIELI_RCD_SIZE)
+#else
 #define JIELI_RCD_SIZE         0x00030000U
-/* The generic user partition takes the last 64 KiB of the span; the areas are
- * 4 KiB aligned and contiguous, so the reserved region stays one block. */
-#define JIELI_USER0_START      (JIELI_TUYAOPEN_BASE + 0x000C1000U)
+#endif
+#if defined(CONFIG_JIELI_USER0_SIZE)
+#define JIELI_USER0_SIZE       ((uint32_t)CONFIG_JIELI_USER0_SIZE)
+#else
 #define JIELI_USER0_SIZE       0x00010000U
+#endif
+
+#define JIELI_KV_KEY_START     (JIELI_TUYAOPEN_BASE)
+#define JIELI_KV_DATA_START    (JIELI_KV_KEY_START + JIELI_KV_KEY_SIZE)
+#define JIELI_UF_START         (JIELI_KV_DATA_START + JIELI_KV_DATA_SIZE)
+#define JIELI_RCD_START        (JIELI_UF_START + JIELI_UF_SIZE)
+#define JIELI_USER0_START      (JIELI_RCD_START + JIELI_RCD_SIZE)
 
 static OPERATE_RET jieli_flash_check_range(uint32_t addr, uint32_t size)
 {

@@ -963,6 +963,7 @@ def create_staging_tree(
         source_overlay_root / "cpu" / chip.cpu / "tools" / "isd_config_rule.c",
         platform_root / "tuyaos" / "tuyaos_adapter" / "src" / "driver" / "tkl_flash.c",
         facts,
+        config_values=config_values,
     )
     configure_usb_download_board(
         board_file, "TCFG_USB_DEVICE" if chip.name == "wl83" else "0x03",

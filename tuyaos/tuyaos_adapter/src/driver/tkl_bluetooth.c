@@ -20,6 +20,10 @@
 
 extern int le_controller_set_random_mac(void *addr);
 
+#if defined(JIELI_SELECTED_CHIP_WL83)
+static uint8_t s_ble_random_addr[6];
+#endif
+
 static int jieli_ble_set_local_address(void)
 {
     NW_MAC_S wifi_mac;
@@ -44,7 +48,15 @@ static int jieli_ble_set_local_address(void)
     } else if (payload_is_one) {
         ble_mac[5] = 0xFEU;
     }
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    /* The HCI address is least significant octet first. */
+    for (size_t i = 0; i < sizeof(ble_mac); ++i) {
+        s_ble_random_addr[i] = ble_mac[sizeof(ble_mac) - 1 - i];
+    }
+    return le_controller_set_random_mac(s_ble_random_addr);
+#else
     return le_controller_set_random_mac(ble_mac);
+#endif
 }
 
 /*
@@ -534,16 +546,19 @@ static void jieli_hci_event_handler(uint8_t packet_type, uint16_t channel, uint8
 
     switch (hci_event_packet_get_type(packet)) {
     case HCI_EVENT_DISCONNECTION_COMPLETE:
-        if (size < 6) {
+        /* WL83 reports parameter length + 1. The handle is complete at
+         * five bytes, but the reason is outside that callback's span. */
+        if (size < 5 || packet[1] < 4 || packet[2] != 0) {
             return;
         }
         event.type = TKL_BLE_GAP_EVT_DISCONNECT;
         event.conn_handle = hci_event_disconnection_complete_get_connection_handle(packet);
         event.gap_event.disconnect.role = s_connection_role;
-        event.gap_event.disconnect.reason = hci_event_disconnection_complete_get_reason(packet);
+        event.gap_event.disconnect.reason =
+            size >= 6 ? hci_event_disconnection_complete_get_reason(packet) : 0x1f; /* Unspecified error */
         if (s_connection_role == TKL_BLE_ROLE_SERVER) {
             ble_cmd_ret_e result = ble_user_cmd_prepare(BLE_CMD_ATT_SEND_INIT, 4, event.conn_handle, 0, 0, 0);
-            printf("[JIELI][BLE] ATT_SEND_INIT release conn:%u result:%d\n", event.conn_handle, result);
+            printf("[JIELI][BLE] ATT_SEND_INIT release conn:%u size:%u result:%d\n", event.conn_handle, size, result);
         }
         if (s_gap_callback != NULL) {
             s_gap_callback(&event);
@@ -663,7 +678,7 @@ static OPERATE_RET jieli_ble_set_data(TKL_BLE_DATA_T const *data, uint8_t is_sca
 /* btstack_init() starts the controller asynchronously.  The native GAP
  * commands must be sent after BT_STATUS_INIT_OK; otherwise the first Tuya
  * advertising request is silently lost by the WL82 controller. */
-static void jieli_ble_apply_advertising(void)
+static OPERATE_RET jieli_ble_apply_advertising(void)
 {
     uint8_t jieli_adv_type;
     int result;
@@ -682,12 +697,25 @@ static void jieli_ble_apply_advertising(void)
         printf("[JIELI] BLE advertising deferred: stack_ready=%d adv_enabled=%d adv_type=%u\n",
                (int)s_ble_stack_ready, (int)s_ble_adv_enabled,
                (unsigned)s_ble_adv_params.adv_type);
-        return;
+        return OPRT_OK;
     }
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    /* ll_hci_adv_set_params reads the LL state synchronously. A queued
+     * BLE_CMD_SET_HCI_CFG can arrive after the first advertisement. */
+    hci_ll_param_t *params = ll_hci_param_config_get();
+    if (params == NULL) {
+        return OPRT_COM_ERROR;
+    }
+    if (s_ble_own_address_type == TKL_BLE_GAP_ADDR_TYPE_RANDOM) {
+        ll_hci_set_random_address(s_ble_random_addr);
+    }
+    params->Own_Address_Type = s_ble_own_address_type;
+#else
     if (jieli_ble_cmd_result((ble_cmd_ret_e)ble_op_set_own_address_type(s_ble_own_address_type)) != OPRT_OK) {
         printf("[JIELI] BLE address type setup failed:%u\n", (unsigned int)s_ble_own_address_type);
-        return;
+        return OPRT_COM_ERROR;
     }
+#endif
     ll_hci_adv_set_params(s_ble_adv_params.adv_interval_min, s_ble_adv_params.adv_interval_max,
                           jieli_adv_type, s_ble_adv_params.direct_addr.type,
                           (uint8_t *)s_ble_adv_params.direct_addr.addr,
@@ -703,7 +731,9 @@ static void jieli_ble_apply_advertising(void)
         printf("[JIELI] BLE advertising enabled\n");
     } else {
         printf("[JIELI] BLE advertising enable failed:%d\n", result);
+        return OPRT_COM_ERROR;
     }
+    return OPRT_OK;
 }
 
 OPERATE_RET tkl_ble_stack_init(uint8_t role)
@@ -781,6 +811,9 @@ OPERATE_RET tkl_ble_gap_addr_set(TKL_BLE_GAP_ADDR_T const *p_peer_addr)
     if (p_peer_addr->type == TKL_BLE_GAP_ADDR_TYPE_RANDOM) {
         result = le_controller_set_random_mac((void *)p_peer_addr->addr);
         if (result == 0) {
+#if defined(JIELI_SELECTED_CHIP_WL83)
+            memcpy(s_ble_random_addr, p_peer_addr->addr, sizeof(s_ble_random_addr));
+#endif
             s_ble_own_address_type = TKL_BLE_GAP_ADDR_TYPE_RANDOM;
         }
         return result == 0 ? OPRT_OK : OPRT_COM_ERROR;
@@ -819,8 +852,7 @@ OPERATE_RET tkl_ble_gap_adv_start(TKL_BLE_GAP_ADV_PARAMS_T const *p_adv_params)
     }
     memcpy(&s_ble_adv_params, p_adv_params, sizeof(s_ble_adv_params));
     s_ble_adv_enabled = 1;
-    jieli_ble_apply_advertising();
-    return OPRT_OK;
+    return jieli_ble_apply_advertising();
 }
 
 OPERATE_RET tkl_ble_gap_adv_stop(void)

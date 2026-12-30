@@ -103,8 +103,6 @@ static int jieli_mac_initialize(void)
     s_wifi_mac[0] = (uint8_t)((s_wifi_mac[0] & 0xFCU) | 0x02U);
     memset(uid, 0, sizeof(uid));
     s_mac_initialized = 1;
-    printf("[JIELI][MAC] dev UID-derived WiFi %02X:%02X:%02X:%02X:%02X:%02X\n",
-           s_wifi_mac[0], s_wifi_mac[1], s_wifi_mac[2], s_wifi_mac[3], s_wifi_mac[4], s_wifi_mac[5]);
     return 0;
 }
 
@@ -116,6 +114,15 @@ static int jieli_mac_get_wifi(uint8_t mac[6])
     memcpy(mac, s_wifi_mac, sizeof(s_wifi_mac));
     return 0;
 }
+
+#if defined(JIELI_SELECTED_CHIP_WL83)
+/* assign_macaddr.c uses this weak hook to initialize the radio and lwIP
+ * netif together, before the first association or DHCP request. */
+int jieli_chip_mac_get_wifi(uint8_t mac[6])
+{
+    return jieli_mac_get_wifi(mac);
+}
+#endif
 
 static int jieli_mac_set_wifi(const uint8_t mac[6])
 {
@@ -133,7 +140,7 @@ static int jieli_mac_set_wifi(const uint8_t mac[6])
  * the events to be delivered: 12 + 5 = 17s. That still leaves the native
  * scan/association enough time to find an intermittently visible AP.
  */
-#define JIELI_WIFI_STA_CONNECT_TIMEOUT_SEC 25
+#define JIELI_WIFI_STA_CONNECT_TIMEOUT_SEC 12
 #define JIELI_WIFI_DHCP_TIMEOUT_SEC 5
 
 /* wifi_connect.h is not included here because its wifi_def.h uses C++ enum
@@ -204,6 +211,9 @@ extern int wifi_off(void);
 extern void wifi_set_connect_sta_block(int block);
 extern int wifi_get_mac(unsigned char *mac);
 extern int wifi_set_mac(char *mac);
+#if defined(JIELI_SELECTED_CHIP_WL83)
+extern void set_wireless_netif_macaddr(const char *mac_addr);
+#endif
 extern unsigned int wifi_get_channel(void);
 extern void wifi_set_channel(unsigned char channel);
 extern void wifi_get_bssid(unsigned char bssid[6]);
@@ -216,7 +226,11 @@ extern void wifi_set_sta_connect_best_ssid(unsigned char enable);
 struct jieli_wifi_store_info {
     int mode;
     unsigned char pwd[2][64];
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    unsigned char ssid[3][33];
+#else
     unsigned char ssid[2][33];
+#endif
     int p2p_role;
     unsigned char sta_cnt;
     unsigned char connect_best_network;
@@ -237,14 +251,15 @@ static OPERATE_RET jieli_result(int result)
 static void jieli_set_default_mode(int mode, const char *ssid, const char *pwd)
 {
     struct jieli_wifi_store_info info;
+    const unsigned slot = (mode == JIELI_WIFI_MODE_AP) ? 1u : 0u;
 
     memset(&info, 0, sizeof(info));
     info.mode = mode;
     if (ssid != NULL) {
-        strncpy((char *)info.ssid[0], ssid, sizeof(info.ssid[0]) - 1);
+        strncpy((char *)info.ssid[slot], ssid, sizeof(info.ssid[slot]) - 1);
     }
     if (pwd != NULL) {
-        strncpy((char *)info.pwd[0], pwd, sizeof(info.pwd[0]) - 1);
+        strncpy((char *)info.pwd[slot], pwd, sizeof(info.pwd[slot]) - 1);
     }
     wifi_set_default_mode(&info, 1, 0);
 }
@@ -307,6 +322,54 @@ static int jieli_set_ap_lan_info(const WF_AP_CFG_IF_S *cfg)
     return net_set_lan_info(&setting);
 }
 
+#if defined(JIELI_SELECTED_CHIP_WL83)
+#include "system/spinlock.h"
+
+/* WL83 continues scanning after ASSOC_TIMEOUT. On AC792 the next scan
+ * completed at +3820 ms and associated at +5104 ms. Allow one recovery
+ * window without restarting STA or resetting netmgr's own watchdog. */
+#define JIELI_ASSOC_GRACE_MS 5500u
+DEFINE_SPINLOCK(s_assoc_lock);
+enum jieli_sta_phase { JL_STA_IDLE, JL_STA_JOINING, JL_STA_GRACE, JL_STA_LINKED };
+static enum jieli_sta_phase s_assoc_phase;
+static uint32_t s_assoc_timeout_ms;
+static uint32_t s_link_up_ms;
+
+static void jieli_sta_set_phase(enum jieli_sta_phase phase)
+{
+    spin_lock(&s_assoc_lock);
+    s_assoc_phase = phase;
+    spin_unlock(&s_assoc_lock);
+}
+
+static void jieli_sta_assoc_timeout(void)
+{
+    uint32_t now = (uint32_t)tkl_system_get_millisecond();
+    spin_lock(&s_assoc_lock);
+    if (s_assoc_phase == JL_STA_JOINING) {
+        s_assoc_timeout_ms = now;
+        s_assoc_phase = JL_STA_GRACE;
+    }
+    spin_unlock(&s_assoc_lock);
+}
+
+static void jieli_sta_join_poll(void)
+{
+    uint32_t now = (uint32_t)tkl_system_get_millisecond();
+    int failed = 0;
+    spin_lock(&s_assoc_lock);
+    if (s_assoc_phase == JL_STA_GRACE && (int32_t)(now - s_assoc_timeout_ms) >= (int32_t)JIELI_ASSOC_GRACE_MS) {
+        s_assoc_phase = JL_STA_IDLE;
+        failed = 1;
+    }
+    spin_unlock(&s_assoc_lock);
+    if (failed && s_wifi_event_cb != NULL) {
+        printf("[JIELI][WIFI] association timeout confirmed\n");
+        s_wifi_event_cb(WFE_CONNECT_FAILED, NULL);
+    }
+}
+#endif
+
 static int jieli_wifi_event_cb(void *priv, int event);
 
 /* Resident STA worker infrastructure (defined next to
@@ -323,13 +386,13 @@ static int jieli_wifi_event_cb(void *priv, int event)
 
     switch (event) {
     case JIELI_WIFI_MODULE_INIT:
-        /* tkl_wifi_init() defers the native start, so apply the vendor-module
-         * knobs here, on the first real wifi_on() from start_ap/station_connect.
-        * Keep connect non-blocking and the best-SSID auto reconnect off so
-         * provisioning credentials are the only thing the module dials. */
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    /* A deferred WL83 start may deliver START without INIT. These setters
+     * are idempotent and must run before the first STA scan. */
+    case JIELI_WIFI_MODULE_START:
+#endif
         wifi_set_connect_sta_block(0);
         wifi_set_sta_connect_best_ssid(0);
-        /* Bound association + DHCP failure reporting before Tuya's 20s retry. */
         wifi_set_sta_connect_timeout(JIELI_WIFI_STA_CONNECT_TIMEOUT_SEC);
         lwip_set_dhcp_timeout(JIELI_WIFI_DHCP_TIMEOUT_SEC);
         break;
@@ -337,19 +400,43 @@ static int jieli_wifi_event_cb(void *priv, int event)
         /* The AP transition is asynchronous and may restore STA auto-connect. */
         wifi_set_sta_connect_best_ssid(0);
         break;
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    case JIELI_WIFI_STA_CONNECT_SUCC:
+        {
+            uint32_t now = (uint32_t)tkl_system_get_millisecond();
+            spin_lock(&s_assoc_lock);
+            s_link_up_ms = now;
+            s_assoc_phase = JL_STA_LINKED;
+            spin_unlock(&s_assoc_lock);
+        }
+        break;
+    case JIELI_WIFI_STA_CONNECT_ASSOC_TIMEOUT:
+        jieli_sta_assoc_timeout();
+        break;
+#endif
     case JIELI_WIFI_DHCP_SUCC:
         /* Association success only means the link is up. Tuya cloud needs a
          * valid IP/DNS route, so report WFE_CONNECTED only after DHCP. */
+#if defined(JIELI_SELECTED_CHIP_WL83)
+        jieli_sta_set_phase(JL_STA_LINKED);
+#endif
         s_wifi_event_cb(WFE_CONNECTED, NULL);
         break;
     case JIELI_WIFI_STA_CONNECT_NO_SSID:
     case JIELI_WIFI_STA_CONNECT_ASSOC_FAIL:
+#if defined(JIELI_SELECTED_CHIP_WL83)
+        jieli_sta_set_phase(JL_STA_IDLE);
+#else
     case JIELI_WIFI_STA_CONNECT_ASSOC_TIMEOUT:
+#endif
         s_wifi_event_cb(WFE_CONNECT_FAILED, NULL);
         break;
     case JIELI_WIFI_STA_DISCONNECT:
     case JIELI_WIFI_DHCP_TIMEOUT:
     case JIELI_WIFI_MODULE_STOP:
+#if defined(JIELI_SELECTED_CHIP_WL83)
+        jieli_sta_set_phase(JL_STA_IDLE);
+#endif
         s_wifi_event_cb(WFE_DISCONNECTED, NULL);
         break;
     default:
@@ -382,6 +469,9 @@ OPERATE_RET tkl_wifi_init(WIFI_EVENT_CB cb)
 {
     OPERATE_RET rt;
 
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    jieli_sta_set_phase(JL_STA_IDLE);
+#endif
     s_wifi_event_cb = cb;
     wifi_set_event_callback(jieli_wifi_event_cb);
     /* Keep the initial WiFi start from reconnecting an empty/stale STA entry
@@ -474,6 +564,9 @@ OPERATE_RET tkl_wifi_start_ap(const WF_AP_CFG_IF_S *cfg)
     if (!cfg) {
         return OPRT_INVALID_PARM;
     }
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    jieli_sta_set_phase(JL_STA_IDLE);
+#endif
     /* NOTE: same caller-context hazard as STA if the AP netcfg path is ever
      * re-enabled (wifi_on() on the caller's task); BLE-only netcfg does not
      * reach this today. Route through a worker thread before turning the
@@ -608,10 +701,26 @@ OPERATE_RET tkl_wifi_set_ip(const WF_IF_E wf, NW_IP_S *ip)
     return OPRT_NOT_SUPPORTED;
 }
 
+static int jieli_apply_wifi_mac(const uint8_t mac[6])
+{
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    uint8_t current[6];
+    if (wifi_get_mac(current) == 0 && memcmp(current, mac, sizeof(current)) == 0) {
+        set_wireless_netif_macaddr((const char *)mac);
+        return 0;
+    }
+#endif
+    int result = wifi_set_mac((char *)mac);
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    if (result == 0) {
+        set_wireless_netif_macaddr((const char *)mac);
+    }
+#endif
+    return result;
+}
+
 OPERATE_RET tkl_wifi_set_mac(const WF_IF_E wf, const NW_MAC_S *mac)
 {
-    OPERATE_RET rt;
-
     (void)wf;
     if (!mac) {
         return OPRT_INVALID_PARM;
@@ -622,8 +731,7 @@ OPERATE_RET tkl_wifi_set_mac(const WF_IF_E wf, const NW_MAC_S *mac)
     if (!wifi_is_on()) {
         return OPRT_OK;
     }
-    rt = jieli_result(wifi_set_mac((char *)mac->mac));
-    return rt;
+    return jieli_result(jieli_apply_wifi_mac(mac->mac));
 }
 
 OPERATE_RET tkl_wifi_get_mac(const WF_IF_E wf, NW_MAC_S *mac)
@@ -640,6 +748,9 @@ OPERATE_RET tkl_wifi_set_work_mode(const WF_WK_MD_E mode)
     switch (mode) {
     case WWM_POWERDOWN:
         s_wifi_mode = mode;
+#if defined(JIELI_SELECTED_CHIP_WL83)
+        jieli_sta_set_phase(JL_STA_IDLE);
+#endif
         return jieli_result(wifi_off());
     case WWM_STATION:
         /* Record the mode only. This call arrives on the BLE workqueue
@@ -864,20 +975,39 @@ static void jieli_sta_connect_work(const jieli_sta_work_t *work)
     int mac_result;
     int set_mac_result;
 
-    printf("[JIELI][WIFI][TRACE] stage=connect_work_enter\n");
+    wifi_is_started = wifi_is_on();
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    /* netmgr calls disconnect before every retry. The native link may
+     * already be up (WL83 state 2) and waiting for its first DHCP lease.
+     * Re-entering STA tears it down. Never extend the original DHCP window. */
+    if (wifi_is_started && strcmp(work->ssid, s_sta_ssid) == 0 &&
+        strcmp(work->passwd, s_sta_passwd) == 0 && wifi_get_sta_connect_state() == 2) {
+        spin_lock(&s_assoc_lock);
+        uint32_t linked_at = s_link_up_ms;
+        spin_unlock(&s_assoc_lock);
+        if ((uint32_t)tkl_system_get_millisecond() - linked_at < JIELI_WIFI_DHCP_TIMEOUT_SEC * 1000u) {
+            printf("[JIELI][WIFI] STA already associated, waiting for DHCP\n");
+            return;
+        }
+    }
+#endif
     memcpy(s_sta_ssid, work->ssid, sizeof(s_sta_ssid));
     memcpy(s_sta_passwd, work->passwd, sizeof(s_sta_passwd));
     printf("[JIELI][WIFI] sta worker begin ssid_len:%u passwd_len:%u\n",
            (unsigned int)strlen(s_sta_ssid), (unsigned int)strlen(s_sta_passwd));
-    printf("[JIELI][WIFI][TRACE] stage=wifi_is_on_begin\n");
-    wifi_is_started = wifi_is_on();
-    printf("[JIELI][WIFI][TRACE] stage=wifi_is_on_done result:%d\n", wifi_is_started);
     if (!wifi_is_started) {
         printf("[JIELI][WIFI][TRACE] stage=wifi_on_begin\n");
         jieli_set_default_mode(JIELI_WIFI_MODE_STA, s_sta_ssid, s_sta_passwd);
+#if defined(JIELI_SELECTED_CHIP_WL83)
+        /* wifi_on starts the forced STA mode and can deliver events inline. */
+        jieli_sta_set_phase(JL_STA_JOINING);
+#endif
         result = wifi_on();
         printf("[JIELI][WIFI][TRACE] stage=wifi_on_done result:%d\n", result);
         if (result != 0) {
+#if defined(JIELI_SELECTED_CHIP_WL83)
+            jieli_sta_set_phase(JL_STA_IDLE);
+#endif
             printf("[JIELI][WIFI] sta worker wifi_on failed\n");
             if (s_wifi_event_cb != NULL) {
                 s_wifi_event_cb(WFE_CONNECT_FAILED, NULL);
@@ -892,6 +1022,9 @@ static void jieli_sta_connect_work(const jieli_sta_work_t *work)
         mac_result = jieli_mac_get_wifi(mac);
         printf("[JIELI][WIFI][TRACE] stage=wifi_mac_get_done result:%d\n", mac_result);
         if (mac_result != 0) {
+#if defined(JIELI_SELECTED_CHIP_WL83)
+            jieli_sta_set_phase(JL_STA_IDLE);
+#endif
             printf("[JIELI][WIFI] sta worker MAC setup failed at get\n");
             if (s_wifi_event_cb != NULL) {
                 s_wifi_event_cb(WFE_CONNECT_FAILED, NULL);
@@ -899,10 +1032,11 @@ static void jieli_sta_connect_work(const jieli_sta_work_t *work)
             return;
         }
 
-        printf("[JIELI][WIFI][TRACE] stage=wifi_set_mac_begin\n");
-        set_mac_result = wifi_set_mac((char *)mac);
-        printf("[JIELI][WIFI][TRACE] stage=wifi_set_mac_done result:%d\n", set_mac_result);
+        set_mac_result = jieli_apply_wifi_mac(mac);
         if (set_mac_result != 0) {
+#if defined(JIELI_SELECTED_CHIP_WL83)
+            jieli_sta_set_phase(JL_STA_IDLE);
+#endif
             printf("[JIELI][WIFI] sta worker MAC setup failed at set\n");
             if (s_wifi_event_cb != NULL) {
                 s_wifi_event_cb(WFE_CONNECT_FAILED, NULL);
@@ -910,6 +1044,13 @@ static void jieli_sta_connect_work(const jieli_sta_work_t *work)
             return;
         }
 
+#if defined(JIELI_SELECTED_CHIP_WL83)
+        /* Re-entering STA here stops the scan just started by wifi_on().
+         * Only an already running radio needs an explicit mode transition. */
+        if (!wifi_is_started) {
+            return;
+        }
+#endif
         printf("[JIELI][WIFI][TRACE] stage=wifi_clear_scan_result_begin\n");
         wifi_clear_scan_result();
         printf("[JIELI][WIFI][TRACE] stage=wifi_clear_scan_result_done\n");
@@ -917,14 +1058,18 @@ static void jieli_sta_connect_work(const jieli_sta_work_t *work)
         wifi_set_sta_connect_best_ssid(0);
         printf("[JIELI][WIFI][TRACE] stage=wifi_set_best_ssid_done\n");
         printf("[JIELI][WIFI][TRACE] stage=wifi_enter_sta_mode_begin\n");
+#if defined(JIELI_SELECTED_CHIP_WL83)
+        jieli_sta_set_phase(JL_STA_JOINING);
+#endif
         result = wifi_enter_sta_mode(s_sta_ssid, s_sta_passwd);
         printf("[JIELI][WIFI][TRACE] stage=wifi_enter_sta_mode_done result:%d\n", result);
         printf("[JIELI][WIFI] station connect ssid_len:%u passwd_len:%u native_result:%d\n",
                (unsigned int)strlen(s_sta_ssid), (unsigned int)strlen(s_sta_passwd), result);
-        /* STA connect is configured as asynchronous. The SDK's return value
-         * is not the association result; native Wi-Fi events report success
-         * or failure. Let netmgr's connection timeout handle a request that
-         * never produces an event instead of forcing an immediate retry. */
+#if defined(JIELI_SELECTED_CHIP_WL83)
+        /* A negative return can precede a successful asynchronous event.
+         * Bound the wait without undoing an inline association. */
+        if (result < 0) jieli_sta_assoc_timeout();
+#endif
     }
 }
 
@@ -942,6 +1087,9 @@ static void jieli_wifi_worker(void *arg)
             printf("[JIELI][WIFI][TRACE] stage=queue_fetch_done\n");
             jieli_sta_connect_work(&work);
         }
+#if defined(JIELI_SELECTED_CHIP_WL83)
+        jieli_sta_join_poll();
+#endif
     }
 }
 
@@ -1001,6 +1149,9 @@ OPERATE_RET tkl_wifi_station_connect(const int8_t *ssid, const int8_t *passwd)
 
 OPERATE_RET tkl_wifi_station_disconnect(void)
 {
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    jieli_sta_set_phase(JL_STA_IDLE);
+#endif
     /* No-op, matching the ipc_ac7916a adapter. The netmgr connect path calls
      * this before every association while the module may still be powered
      * down (deferred start); driving the vendor wifi_off() sequence from the
@@ -1059,6 +1210,9 @@ OPERATE_RET tkl_wifi_station_get_status(WF_STATION_STAT_E *stat)
      * DHCP=6.
      */
     switch (sdk_state) {
+    case 1:
+        *stat = WSS_CONNECTING;
+        break;
     case 2:
         *stat = WSS_CONN_SUCCESS;
         break;
@@ -1066,11 +1220,18 @@ OPERATE_RET tkl_wifi_station_get_status(WF_STATION_STAT_E *stat)
         *stat = WSS_NO_AP_FOUND;
         break;
     case 4:
-    case 5:
         *stat = WSS_CONN_FAIL;
+        break;
+    case 5:
+        spin_lock(&s_assoc_lock);
+        *stat = (s_assoc_phase == JL_STA_GRACE) ? WSS_CONNECTING : WSS_CONN_FAIL;
+        spin_unlock(&s_assoc_lock);
         break;
     case 6:
         *stat = WSS_GOT_IP;
+        break;
+    case 7:
+        *stat = WSS_DHCP_FAIL;
         break;
     default:
         *stat = WSS_IDLE;

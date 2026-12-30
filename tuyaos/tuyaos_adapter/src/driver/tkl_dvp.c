@@ -41,14 +41,7 @@
 #if defined(JIELI_SELECTED_CHIP_WL82) && ((defined(JIELI_BOARD_CAMERA_DVP) && (JIELI_BOARD_CAMERA_DVP == 1)) ||        \
                                           (defined(JIELI_BOARD_CAMERA_SPI) && (JIELI_BOARD_CAMERA_SPI == 1)))
 
-/* The board names the camera geometry; these are only the fallbacks for a
- * build that did not stage them. */
-#if !defined(JIELI_BOARD_CAMERA_WIDTH)
-#define JIELI_BOARD_CAMERA_WIDTH 640
-#endif
-#if !defined(JIELI_BOARD_CAMERA_HEIGHT)
-#define JIELI_BOARD_CAMERA_HEIGHT 480
-#endif
+#include "jieli_media.h"
 
 #define CAM_TAG "camera"
 
@@ -69,6 +62,8 @@ static void                 *s_video_dev   = NULL;
 static uint32_t              s_frame_id    = 0;
 static uint32_t              s_frame_count = 0;
 static uint32_t              s_frame_drops = 0;
+static uint32_t              s_frame_start_ms;
+static uint32_t              s_frame_truncated;
 
 /* Hand a packed frame to the TDD-owned buffer. A NULL assign means the
  * consumer is behind: refuse the frame rather than reuse one already
@@ -77,17 +72,21 @@ static void camera_deliver_frame(uint8_t *data, uint32_t len, uint16_t width, ui
 {
     TUYA_DVP_FRAME_MANAGE_T *frame;
 
-    if (data == NULL || len == 0U || s_cfg.inter_cfg.assign_cb == NULL) {
+    if (data == NULL || len == 0U || s_cfg.inter_cfg.assign_cb == NULL || s_cfg.inter_cfg.post_cb == NULL) {
         return;
     }
 
     frame = s_cfg.inter_cfg.assign_cb(fmt, s_cfg.inter_cfg.cb_param);
-    if (frame == NULL || frame->data == NULL) {
+    if (frame == NULL) {
         s_frame_drops++;
         return;
     }
-    if (len > frame->data_len) {
-        len = frame->data_len;
+    if (frame->data == NULL || len > frame->data_len) {
+        ++s_frame_truncated;
+        frame->is_frame_complete = 0;
+        frame->data_len = frame->total_frame_len = 0;
+        s_cfg.inter_cfg.post_cb(frame, s_cfg.inter_cfg.cb_param);
+        return;
     }
 
     memcpy(frame->data, data, len);
@@ -100,8 +99,9 @@ static void camera_deliver_frame(uint8_t *data, uint32_t len, uint16_t width, ui
     frame->data_len          = len;
     frame->total_frame_len   = len;
 
-    if (s_cfg.inter_cfg.post_cb != NULL) {
-        s_cfg.inter_cfg.post_cb(frame, s_cfg.inter_cfg.cb_param);
+    if (s_cfg.inter_cfg.post_cb(frame, s_cfg.inter_cfg.cb_param) != OPRT_OK) {
+        ++s_frame_drops;
+        return;
     }
 
     if (s_frame_count++ == 0) {
@@ -416,8 +416,7 @@ static void dvp_capture_thread(void *arg)
         }
     }
 
-    /* video0's open is what turns the sensor clock on (PH2 is an ISC output
-     * channel) and brings the ISP up; the table the TDD wrote before
+    /* Opening video0 enables the board XCLK and ISP. The table written before
      * tkl_dvp_start() therefore landed on a sensor without a clock. Ask the
      * board to replay reset + tables now, exactly like the SPI path does after
      * arming SPI2. */
@@ -724,13 +723,8 @@ static void spi_capture_thread(void *arg)
 
     (void)arg;
 
-    /* The J4 sensor clock is PH2 (shared with the DVP path on purpose). The
-     * vendor sensor driver configures its registers over iic1. The vendor's
-     * DevKitBoard SPI-camera example drives PH2 with CH1_PLL_24M
-     * (apps/common/example/Devkitboard_test/spi_camera.c:255); CH3 is the
-     * wifi_camera board's PH8 channel and does not clock this pin. */
-    printf("[%s] SPI: output XCLK PH2 (CH1_PLL_24M)\n", CAM_TAG);
-    gpio_output_channle(IO_PORTH_02, CH1_PLL_24M);
+    /* Start the sensor clock on the board-selected output. */
+    gpio_output_channle(JIELI_CAMERA_XCLK, CH1_PLL_24M);
 
     /* Bring the sensor up first (open + XCLK re-arm), then arm SPI2 and only
      * then let the sensor restart its stream: the vendor order is video1.0 ->
@@ -841,7 +835,7 @@ static void spi_capture_thread(void *arg)
     dev_close(s_spi_dev);
     s_spi_dev = NULL;
 out_sensor:
-    gpio_clear_output_channle(IO_PORTH_02, CH1_PLL_24M);
+    gpio_clear_output_channle(JIELI_CAMERA_XCLK, CH1_PLL_24M);
     printf("[%s] SPI capture stopped\n", CAM_TAG);
     s_stopped = 1;
 }
@@ -853,8 +847,8 @@ static OPERATE_RET spi_prepare(void)
     /* The sensor is configured over IIC1 by the TDD before tkl_dvp_start(),
      * so it needs its MCLK from init() rather than from a vendor video1
      * open. Re-asserting the channel later is harmless. */
-    printf("[%s] SPI: output XCLK PH2 early for TDD sensor init\n", CAM_TAG);
-    gpio_output_channle(IO_PORTH_02, CH1_PLL_24M);
+    printf("[%s] SPI: output XCLK early for TDD sensor init\n", CAM_TAG);
+    gpio_output_channle(JIELI_CAMERA_XCLK, CH1_PLL_24M);
     tkl_system_sleep(5);
 
     /* Line buffers must live in internal RAM: the ISR runs from
@@ -923,7 +917,7 @@ OPERATE_RET tkl_dvp_init(TUYA_DVP_CFG_T *cfg)
 {
     OPERATE_RET rt;
 
-    if (cfg == NULL || cfg->inter_cfg.assign_cb == NULL) {
+    if (cfg == NULL || cfg->inter_cfg.assign_cb == NULL || cfg->inter_cfg.post_cb == NULL) {
         return OPRT_INVALID_PARM;
     }
     if (s_inited) {
@@ -1021,6 +1015,8 @@ OPERATE_RET tkl_dvp_start(void)
 #endif
     }
 
+    s_frame_count = s_frame_drops = s_frame_truncated = 0;
+    s_frame_start_ms = tkl_system_get_tick_count();
     s_running = 1;
     s_stopped = 0;
 
@@ -1082,7 +1078,7 @@ OPERATE_RET tkl_dvp_stop(void)
     s_running = 0;
     /* The capture thread closes its vendor devices (SPI2 -> sensor -> XCLK,
      * or video0) before it marks itself stopped. Wait for that teardown so a
-     * later path switch sees PA2/PA3/PA4 and PH0-PH3 released, not a task that
+     * later path switch sees the bus released, not a task that
      * was killed mid-ioctl still holding them. */
     for (waited = 0; waited < 100 && !s_stopped; waited++) {
         tkl_system_sleep(10);
@@ -1103,6 +1099,9 @@ OPERATE_RET tkl_dvp_stop(void)
         return OPRT_COM_ERROR;
     }
 #endif
+    uint32_t elapsed = (uint32_t)tkl_system_get_tick_count() - s_frame_start_ms;
+    printf("[%s] frames=%u no_buffer=%u truncated=%u elapsed_ms=%u\n", CAM_TAG, (unsigned)s_frame_count,
+           (unsigned)s_frame_drops, (unsigned)s_frame_truncated, (unsigned)elapsed);
     tkl_thread_release(s_thread);
     s_thread  = NULL;
     s_started = false;
@@ -1182,6 +1181,7 @@ OPERATE_RET tkl_dvp_set_h264_bitrate(uint32_t kbps)
 static TUYA_DVP_CFG_T    s_wl83_cfg;
 static bool              s_wl83_inited;
 static bool              s_wl83_started;
+static bool              s_wl83_stopping;
 static TKL_MUTEX_HANDLE  s_wl83_lock;
 static TKL_THREAD_HANDLE s_wl83_thread;
 static TKL_SEM_HANDLE    s_wl83_exit_sem;
@@ -1189,7 +1189,6 @@ static volatile bool     s_wl83_running;
 static void             *s_wl83_video_dev;
 static void             *s_wl83_fb_dev;
 static uint32_t          s_wl83_frame_id;
-static uint32_t          s_wl83_frame_count;
 static uint32_t          s_wl83_jpeg_div;
 static bool              s_wl83_jpeg_codec_inited;
 static uint8_t           s_wl83_jpeg_buf[WL83_DVP_JPEG_BUF_SIZE + 32U] __attribute__((aligned(32)));
@@ -1282,6 +1281,8 @@ static void _wl83_dvp_task(void *arg)
 {
     (void)arg;
     struct fb_map_user map;
+    uint32_t started_ms = tkl_system_get_tick_count();
+    uint32_t captured = 0, raw_ok = 0, jpeg_ok = 0, missed = 0;
 
     while (s_wl83_running) {
         bool got = false;
@@ -1301,6 +1302,7 @@ static void _wl83_dvp_task(void *arg)
             continue;
         }
 
+        ++captured;
         uint16_t w          = (map.width > 0U) ? map.width : s_wl83_cfg.width;
         uint16_t h          = (map.height > 0U) ? map.height : s_wl83_cfg.height;
         uint32_t yuv420_len = (uint32_t)w * (uint32_t)h * 3U / 2U;
@@ -1341,8 +1343,8 @@ static void _wl83_dvp_task(void *arg)
         }
 
         TUYA_DVP_FRAME_MANAGE_T *jpeg_frame = NULL;
-        if (want_jpeg && ((s_wl83_jpeg_div++ % WL83_DVP_JPEG_STRIDE_FRAMES) == 0U) &&
-            s_wl83_cfg.inter_cfg.assign_cb != NULL) {
+        bool jpeg_due = want_jpeg && ((s_wl83_jpeg_div++ % WL83_DVP_JPEG_STRIDE_FRAMES) == 0U);
+        if (jpeg_due) {
             struct jpeg_encode_req req;
             uintptr_t              y_size = (uintptr_t)w * (uintptr_t)h;
 
@@ -1387,19 +1389,30 @@ static void _wl83_dvp_task(void *arg)
         }
         tkl_mutex_unlock(s_wl83_lock);
 
-        if (frame != NULL) {
-            if (s_wl83_cfg.inter_cfg.post_cb != NULL) {
-                s_wl83_cfg.inter_cfg.post_cb(frame, s_wl83_cfg.inter_cfg.cb_param);
-            }
-            if (frame->is_frame_complete && s_wl83_frame_count++ == 0U) {
-                printf("[%s] first frame: %ux%u len=%u\n", WL83_DVP_TAG, (unsigned)w, (unsigned)h, (unsigned)out_len);
+        /* A post transfers ownership. Never inspect the buffer afterwards. */
+        bool raw_complete = frame && frame->is_frame_complete;
+        bool jpeg_complete = jpeg_frame && jpeg_frame->is_frame_complete;
+        if (frame && s_wl83_cfg.inter_cfg.post_cb(frame, s_wl83_cfg.inter_cfg.cb_param) != OPRT_OK)
+            raw_complete = false;
+        if (jpeg_frame && s_wl83_cfg.inter_cfg.post_cb(jpeg_frame, s_wl83_cfg.inter_cfg.cb_param) != OPRT_OK)
+            jpeg_complete = false;
+        if (want_raw) {
+            if (raw_complete) {
+                if (raw_ok++ == 0U) {
+                    printf("[%s] first frame: %ux%u len=%u\n", WL83_DVP_TAG, (unsigned)w, (unsigned)h, (unsigned)out_len);
+                }
+            } else {
+                ++missed;
             }
         }
-        if (jpeg_frame != NULL && s_wl83_cfg.inter_cfg.post_cb != NULL) {
-            s_wl83_cfg.inter_cfg.post_cb(jpeg_frame, s_wl83_cfg.inter_cfg.cb_param);
+        if (jpeg_due) {
+            if (jpeg_complete) ++jpeg_ok;
+            else ++missed;
         }
     }
-
+    printf("[%s] captured=%u raw=%u jpeg=%u missed=%u elapsed_ms=%u\n", WL83_DVP_TAG, (unsigned)captured,
+           (unsigned)raw_ok, (unsigned)jpeg_ok, (unsigned)missed,
+           (unsigned)((uint32_t)tkl_system_get_tick_count() - started_ms));
     if (s_wl83_exit_sem != NULL) {
         tkl_semaphore_post(s_wl83_exit_sem);
     }
@@ -1428,7 +1441,6 @@ OPERATE_RET tkl_dvp_init(TUYA_DVP_CFG_T *cfg)
     tkl_mutex_lock(s_wl83_lock);
     s_wl83_cfg         = *cfg;
     s_wl83_frame_id    = 0U;
-    s_wl83_frame_count = 0U;
     s_wl83_jpeg_div    = 0U;
     s_wl83_inited      = true;
     tkl_mutex_unlock(s_wl83_lock);
@@ -1442,6 +1454,10 @@ OPERATE_RET tkl_dvp_start(void)
     }
 
     tkl_mutex_lock(s_wl83_lock);
+    if (!s_wl83_inited || s_wl83_stopping || (s_wl83_started && !s_wl83_running)) {
+        tkl_mutex_unlock(s_wl83_lock);
+        return OPRT_RESOURCE_NOT_READY;
+    }
     if (s_wl83_started) {
         tkl_mutex_unlock(s_wl83_lock);
         return OPRT_OK;
@@ -1454,6 +1470,8 @@ OPERATE_RET tkl_dvp_start(void)
             s_wl83_jpeg_codec_inited = true;
         } else {
             printf("[%s] jpeg_codec_init failed\n", WL83_DVP_TAG);
+            tkl_mutex_unlock(s_wl83_lock);
+            return OPRT_COM_ERROR;
         }
     }
 
@@ -1500,24 +1518,25 @@ OPERATE_RET tkl_dvp_start(void)
     s_wl83_video_dev = video_fd;
     s_wl83_fb_dev    = fb_fd;
     if (s_wl83_exit_sem == NULL) {
-        (void)tkl_semaphore_create_init(&s_wl83_exit_sem, 0, 1);
+        if (tkl_semaphore_create_init(&s_wl83_exit_sem, 0, 1) != OPRT_OK) {
+            _wl83_close_hw_locked();
+            tkl_mutex_unlock(s_wl83_lock);
+            return OPRT_COM_ERROR;
+        }
     } else {
         while (tkl_semaphore_wait(s_wl83_exit_sem, 0U) == OPRT_OK) {
         }
     }
     s_wl83_running = true;
-    tkl_mutex_unlock(s_wl83_lock);
 
     if (tkl_thread_create(&s_wl83_thread, "tkl_dvp_wl83", 4096, TKL_THREAD_PRI_ABOVE_NORMAL, _wl83_dvp_task, NULL) !=
         OPRT_OK) {
-        tkl_mutex_lock(s_wl83_lock);
         s_wl83_running = false;
         _wl83_close_hw_locked();
         tkl_mutex_unlock(s_wl83_lock);
         return OPRT_COM_ERROR;
     }
 
-    tkl_mutex_lock(s_wl83_lock);
     s_wl83_started = true;
     tkl_mutex_unlock(s_wl83_lock);
     return OPRT_OK;
@@ -1534,11 +1553,19 @@ OPERATE_RET tkl_dvp_stop(void)
         tkl_mutex_unlock(s_wl83_lock);
         return OPRT_OK;
     }
+    if (s_wl83_stopping) {
+        tkl_mutex_unlock(s_wl83_lock);
+        return OPRT_RESOURCE_NOT_READY;
+    }
+    s_wl83_stopping = true;
     s_wl83_running = false;
     tkl_mutex_unlock(s_wl83_lock);
 
     if (s_wl83_thread != NULL) {
         if (s_wl83_exit_sem != NULL && tkl_semaphore_wait(s_wl83_exit_sem, 2000U) != OPRT_OK) {
+            tkl_mutex_lock(s_wl83_lock);
+            s_wl83_stopping = false;
+            tkl_mutex_unlock(s_wl83_lock);
             printf("[%s] capture thread did not stop in 2s\n", WL83_DVP_TAG);
             return OPRT_COM_ERROR;
         }
@@ -1548,6 +1575,7 @@ OPERATE_RET tkl_dvp_stop(void)
 
     tkl_mutex_lock(s_wl83_lock);
     _wl83_close_hw_locked();
+    s_wl83_stopping = false;
     s_wl83_started = false;
     tkl_mutex_unlock(s_wl83_lock);
     return OPRT_OK;
@@ -1562,11 +1590,15 @@ OPERATE_RET tkl_dvp_deinit(void)
     if (rt != OPRT_OK) {
         return rt;
     }
+    tkl_mutex_lock(s_wl83_lock);
+    if (s_wl83_started || s_wl83_stopping) {
+        tkl_mutex_unlock(s_wl83_lock);
+        return OPRT_RESOURCE_NOT_READY;
+    }
     if (s_wl83_exit_sem != NULL) {
         tkl_semaphore_release(s_wl83_exit_sem);
         s_wl83_exit_sem = NULL;
     }
-    tkl_mutex_lock(s_wl83_lock);
     memset(&s_wl83_cfg, 0, sizeof(s_wl83_cfg));
     s_wl83_inited = false;
     tkl_mutex_unlock(s_wl83_lock);

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import Mapping, Optional
 
@@ -18,60 +19,42 @@ class JielichipConfig:
         name: str,
         cpu: str,
         sdk_dir: str,
-        probe: Path,
         sdk_source_relative: Path,
         board_build_relative: Path,
         elf_relative: Path,
         tools_relative: Path,
         raw_app_sections: tuple[str, ...],
-        legacy_sdk_dirs=(),
-        demo_lists_example_sources: bool = False,
     ):
         self.name = name
         self.cpu = cpu
         self.sdk_dir = sdk_dir
-        self.probe = probe
         self.sdk_source_relative = sdk_source_relative
         self.board_build_relative = board_build_relative
         self.elf_relative = elf_relative
         self.tools_relative = tools_relative
         self.raw_app_sections = raw_app_sections
-        self.legacy_sdk_dirs = tuple(legacy_sdk_dirs)
-        # Whether this chip's vendor demo_hello Makefile lists its own
-        # apps/common/example/** self-test programs in c_SRC_FILES. The staging
-        # step strips them; the flag lets it tell "nothing to strip because this
-        # vendor layout has none" apart from "the Makefile moved and the strip
-        # silently stopped working". wl82 lists none, wl83 lists 34.
-        self.demo_lists_example_sources = demo_lists_example_sources
 
 JIELI_CHIPS = {
     "wl82": JielichipConfig(
         name="wl82",
         cpu="wl82",
         sdk_dir="chip/wl82/AC79_AIoT_SDK",
-        # Legacy layout kept as a disk fallback: the SDK used to sit at the
-        # module root and existing checkouts may still have it there.
-        legacy_sdk_dirs=("AC79_AIoT_SDK",),
-        probe=Path("apps/demo/demo_hello/board/wl82/Makefile"),
         sdk_source_relative=Path("."),
         board_build_relative=Path("apps/demo/demo_hello/board/wl82"),
         elf_relative=Path("cpu/wl82/tools/sdk.elf"),
         tools_relative=Path("cpu/wl82/tools"),
-        raw_app_sections=(".text", ".data", ".ram0_data", ".cache_ram_data", ".dynamic_data"),
+        raw_app_sections=(".text", ".data", ".dynamic_data", ".ram0_data", ".cache_ram_data"),
     ),
     "wl83": JielichipConfig(
         name="wl83",
         cpu="wl83",
         sdk_dir="chip/wl83/AC792_SDK",
-        legacy_sdk_dirs=(),
-        probe=Path("sdk/apps/demo/demo_hello/board/wl83/Makefile"),
         sdk_source_relative=Path("sdk"),
         board_build_relative=Path("apps/demo/demo_hello/board/wl83"),
         elf_relative=Path("cpu/wl83/tools/sdk.elf"),
         tools_relative=Path("cpu/wl83/tools"),
         # Match AC792 SDK's Windows download.c section concatenation order.
         raw_app_sections=(".text", ".data", ".dcache_ram_data", ".video_ram_data", ".ram0_data"),
-        demo_lists_example_sources=True,
     ),
 }
 
@@ -92,22 +75,22 @@ def resolve_sdk_root(
     env = os.environ if environ is None else environ
     chip = resolve_chip(env, chip_name)
     configured = env.get("JIELI_SDK_ROOT", "").strip()
-    candidates = []
-    if configured:
-        candidates.append(Path(configured).expanduser())
-    candidates.append((module_root / chip.sdk_dir).resolve())
-    for legacy in chip.legacy_sdk_dirs:
-        candidates.append((module_root / legacy).resolve())
-    if chip.name == "wl82":
-        candidates.append((module_root / "../../../AC79_AIoT_SDK").resolve())
+    # Resolve relative overrides against the platform, independent of the caller's cwd.
+    root = (module_root / (Path(configured).expanduser() if configured else chip.sdk_dir)).resolve()
+    probe = root / chip.sdk_source_relative / chip.board_build_relative / "Makefile"
+    if not probe.is_file():
+        raise BuildError(
+            f"Missing {chip.name} SDK: {probe}. Set JIELI_SDK_ROOT to the SDK checkout "
+            f"or install the SDK under {module_root / chip.sdk_dir}."
+        )
+    return root
 
-    for candidate in candidates:
-        if (candidate / chip.probe).is_file():
-            return candidate
 
-    searched = ", ".join(str(path) for path in candidates)
-    sdk_repo = "fw-AC79_AIoT_SDK" if chip.name == "wl82" else "fw-AC792_SDK"
-    raise BuildError(
-        f"Jieli SDK not found for chip '{chip.name}'; set JIELI_SDK_ROOT to a "
-        f"{sdk_repo} checkout. Searched: {searched}"
-    )
+if __name__ == "__main__":
+    # CMake needs the source tree. The public override always names the checkout.
+    try:
+        profile = resolve_chip(chip_name=sys.argv[1])
+        checkout = resolve_sdk_root(chip_name=profile.name)
+        print((checkout / profile.sdk_source_relative).as_posix())
+    except BuildError as exc:
+        sys.exit(str(exc))

@@ -3,6 +3,11 @@
 #include "tkl_ota.h"
 #include "tuya_error_code.h"
 #include "asm/cpu.h"
+#if defined(JIELI_SELECTED_CHIP_WL82)
+#include "asm/system_reset_reason.h"
+#else
+#include "asm/power/power_reset.h"
+#endif
 #include "system/malloc.h"
 #include "system/sys_time.h"
 
@@ -56,13 +61,13 @@ static TKL_ABILITY_T s_jieli_ability = {
 
 /* Declared here rather than in a private header, matching how tkl_vad.c
  * declares tkl_jieli_vad_feed_capture. */
-#if defined(CONFIG_MEDIA_ENABLE)
+#if defined(CONFIG_MEDIA_ENABLE) && defined(ENABLE_AUDIO) && ENABLE_AUDIO
 OPERATE_RET tkl_jieli_audio_prepare(void);
 #endif
 
 OPERATE_RET tkl_init(void)
 {
-#if defined(CONFIG_MEDIA_ENABLE)
+#if defined(CONFIG_MEDIA_ENABLE) && defined(ENABLE_AUDIO) && ENABLE_AUDIO
     /* Vendor audio_server bring-up. The board's own audio registration happens
      * separately, through board_register_hardware() -> tdd_audio_register(). */
     return tkl_jieli_audio_prepare();
@@ -169,15 +174,67 @@ int tkl_system_get_random(uint32_t range)
 
 void tkl_system_reset(void)
 {
+#if defined(JIELI_SELECTED_CHIP_WL82)
     system_reset();
+#else
+    system_reset(RESET_FLAG_RESERVE);
+#endif
 }
 
 TUYA_RESET_REASON_E tkl_system_get_reset_reason(char **describe)
 {
-    if (describe) {
-        *describe = "unknown";
+    char *label = "unknown";
+    TUYA_RESET_REASON_E reason = TUYA_RESET_REASON_UNKNOWN;
+#if defined(JIELI_SELECTED_CHIP_WL82)
+    int flags = system_reset_reason_get();
+    if (flags & SYS_RST_WDT) {
+        reason = TUYA_RESET_REASON_HW_WDOG;
+        label = "WDT";
+    } else if (flags & SYS_RST_VDDIO_LOW_PWR) {
+        reason = TUYA_RESET_REASON_BROWNOUT;
+        label = "VDDIO LOW";
+    } else if (flags & SYS_RST_SOFT) {
+        reason = TUYA_RESET_REASON_SOFTWARE;
+        label = "SOFT";
+    } else if (flags & SYS_RST_LONG_PRESS) {
+        reason = TUYA_RESET_REASON_EXTERNAL;
+        label = "LONG PRESS";
+    } else if (flags & SYS_RST_VDDIO_PWR_ON) {
+        reason = TUYA_RESET_REASON_POWERON;
+        label = "POWER ON";
+    } else if (flags & (SYS_RST_ALM_WKUP | SYS_RST_PORT_WKUP | SYS_RST_LPTMR_WKUP)) {
+        reason = TUYA_RESET_REASON_DEEPSLEEP;
+        label = "WAKEUP";
+    } else if (flags & (SYS_RST_VCM | SYS_RST_12V)) {
+        label = (flags & SYS_RST_VCM) ? "VCM" : "12V";
     }
-    return TUYA_RESET_REASON_UNKNOWN;
+#else
+    if (is_reset_source(P33_WDT_RST) || is_reset_source(P11_WDT_RST)) {
+        reason = TUYA_RESET_REASON_HW_WDOG;
+        label = "WDT";
+    } else if (is_reset_source(P33_MCLR_RST) || is_reset_source(P33_PPINR_RST) || is_reset_source(P33_PPINR1_RST)) {
+        reason = TUYA_RESET_REASON_EXTERNAL;
+        label = "EXTERNAL";
+    } else if (is_reset_source(P33_SOFT_RST) || is_reset_source(MSYS_SOFT_RST) || is_reset_source(P11_SOFT_RST)) {
+        reason = TUYA_RESET_REASON_SOFTWARE;
+        label = "SOFT";
+        if (is_system_reset(EXCEPTION_FLAG) || is_system_reset(ASSERT_FLAG)) {
+            reason = TUYA_RESET_REASON_CRASH;
+            label = "EXCEPTION/ASSERT";
+        }
+    } else if (is_reset_source(P33_VDDIO_POR_RST)) {
+        reason = TUYA_RESET_REASON_POWERON;
+        label = "POWER ON";
+    } else if (is_reset_source(P33_VDDIO_LVD_RST)) {
+        /* LVD can also be asserted at power-on. */
+        label = "VDDIO LVD/POR";
+    } else if (is_reset_source(MSYS_P2M_RST) || is_reset_source(MSYS_LPMR_RST)) {
+        reason = TUYA_RESET_REASON_DEEPSLEEP;
+        label = "WAKEUP";
+    }
+#endif
+    if (describe) *describe = label;
+    return reason;
 }
 
 OPERATE_RET tkl_system_get_cpu_info(TUYA_CPU_INFO_T **cpu_ary, int *cpu_cnt)

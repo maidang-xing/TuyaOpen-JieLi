@@ -1,38 +1,7 @@
 set(CMAKE_SYSTEM_NAME Generic)
 set(CMAKE_SYSTEM_PROCESSOR pi32v2)
 
-if(CONFIG_CHIP_CHOICE STREQUAL "wl82")
-    set(JIELI_CPU wl82)
-    set(JIELI_SDK_PROBE "apps/demo/demo_hello/board/wl82/Makefile")
-elseif(CONFIG_CHIP_CHOICE STREQUAL "wl83")
-    set(JIELI_CPU wl83)
-    set(JIELI_SDK_PROBE "apps/demo/demo_hello/board/wl83/Makefile")
-else()
-    message(FATAL_ERROR "JIELI requires CONFIG_CHIP_CHOICE to be wl82 or wl83")
-endif()
-
-if(DEFINED ENV{JIELI_SDK_ROOT})
-    set(JIELI_SDK_ROOT "$ENV{JIELI_SDK_ROOT}")
-elseif(CONFIG_CHIP_CHOICE STREQUAL "wl83" AND EXISTS "${PLATFORM_PATH}/chip/wl83/AC792_SDK/sdk/Makefile")
-    set(JIELI_SDK_ROOT "${PLATFORM_PATH}/chip/wl83/AC792_SDK/sdk")
-elseif(CONFIG_CHIP_CHOICE STREQUAL "wl82" AND EXISTS "${PLATFORM_PATH}/chip/wl82/AC79_AIoT_SDK")
-    set(JIELI_SDK_ROOT "${PLATFORM_PATH}/chip/wl82/AC79_AIoT_SDK")
-elseif(CONFIG_CHIP_CHOICE STREQUAL "wl82" AND EXISTS "${PLATFORM_PATH}/AC79_AIoT_SDK")
-    set(JIELI_SDK_ROOT "${PLATFORM_PATH}/AC79_AIoT_SDK")
-else()
-    if(CONFIG_CHIP_CHOICE STREQUAL "wl82")
-        set(JIELI_SDK_ROOT "${PLATFORM_PATH}/../../../AC79_AIoT_SDK")
-    else()
-        message(FATAL_ERROR "WL83 SDK not found under ${PLATFORM_PATH}")
-    endif()
-endif()
-if(NOT EXISTS "${JIELI_SDK_ROOT}/${JIELI_SDK_PROBE}")
-    message(FATAL_ERROR
-        "Jieli SDK profile does not match CONFIG_CHIP_CHOICE=${CONFIG_CHIP_CHOICE}: ${JIELI_SDK_ROOT}")
-endif()
-string(TOUPPER "${JIELI_CPU}" JIELI_CPU_DEFINE)
-file(TO_CMAKE_PATH "${JIELI_SDK_ROOT}" JIELI_SDK_ROOT)
-set(JIELI_SDK_ROOT "${JIELI_SDK_ROOT}" CACHE PATH "JieLi SDK root" FORCE)
+include("${CMAKE_CURRENT_LIST_DIR}/sdk_root.cmake")
 
 function(_jieli_toolchain_find_tool tool_dir logical_name output)
     if(CMAKE_HOST_WIN32)
@@ -110,7 +79,7 @@ endif()
 if(NOT JIELI_TOOL_DIR)
     set(toolchain_candidates
         "${PLATFORM_PATH}/.tools/portable-jieli-linux/jieli-linux-toolchains-20260730.1/pi32v2/bin"
-        "${JIELI_SDK_ROOT}/../ipc_ac7916a/toolchain/jieli-linux-toolchains/pi32v2/bin"
+        "${JIELI_SDK_SOURCE_ROOT}/../ipc_ac7916a/toolchain/jieli-linux-toolchains/pi32v2/bin"
         "${CMAKE_CURRENT_LIST_DIR}/../tools/jieli-toolchain/jieli-linux-toolchains-20260730.1/pi32v2/bin"
         "${CMAKE_CURRENT_LIST_DIR}/../../tools/jieli-toolchain/jieli-linux-toolchains-20260730.1/pi32v2/bin"
         "${CMAKE_CURRENT_LIST_DIR}/../tools/jieli-toolchain/pi32v2/bin"
@@ -155,8 +124,8 @@ endif()
 set(CMAKE_C_COMPILER "${JIELI_CLANG}")
 set(CMAKE_CXX_COMPILER "${JIELI_CLANG}")
 
-set(JIELI_NEWLIB_INCLUDE "${JIELI_SDK_ROOT}/include_lib/newlib/include")
-set(JIELI_CPP_INCLUDE "${JIELI_SDK_ROOT}/include_lib/c++/include")
+set(JIELI_NEWLIB_INCLUDE "${JIELI_SDK_SOURCE_ROOT}/include_lib/newlib/include")
+set(JIELI_CPP_INCLUDE "${JIELI_SDK_SOURCE_ROOT}/include_lib/c++/include")
 set(JIELI_C_INCLUDE_FLAGS "-isystem${JIELI_NEWLIB_INCLUDE}")
 set(JIELI_CXX_INCLUDE_FLAGS
     "-isystem${JIELI_NEWLIB_INCLUDE} -isystem${JIELI_CPP_INCLUDE}")
@@ -171,6 +140,13 @@ set(CMAKE_CXX_FLAGS
 set(CMAKE_C_COMPILER_WORKS 1)
 set(CMAKE_CXX_COMPILER_WORKS 1)
 
+# pi32v2 clang can have an empty CMake compiler ID. Without depfiles Ninja
+# silently reuses objects after board headers or tuya_kconfig.h change.
+if(CMAKE_GENERATOR MATCHES "^Ninja")
+    set(CMAKE_DEPFILE_FLAGS_C "-MD -MT <DEP_TARGET> -MF <DEP_FILE>")
+    set(CMAKE_DEPFILE_FLAGS_CXX "${CMAKE_DEPFILE_FLAGS_C}")
+endif()
+
 # ---------------------------------------------------------------------------
 # Shadow build plan
 #
@@ -181,46 +157,29 @@ set(CMAKE_CXX_COMPILER_WORKS 1)
 # interpreter included, is a warning and never a FATAL_ERROR -- so a configure
 # whose resolver skipped is caught at the build step instead.
 #
-# TOS_PYTHON is the interpreter tos.py pinned for this build, an absolute path.
-# The bare "python" fallback the top-level CMakeLists uses when tos.py did not
-# inject one is resolved through find_program, so PATH is never trusted for the
-# executable name. JIELI_SDK_ROOT and JIELI_TOOL_DIR are deliberately not
-# forwarded: the resolver re-derives both from the same environment this file
-# reads, and on wl83 this file's JIELI_SDK_ROOT is the SDK *source* root while
-# the Python helper's environment variable means the *checkout* root.
-# ---------------------------------------------------------------------------
 set(JIELI_BUILD_PLAN_SCRIPT "${PLATFORM_PATH}/tools/jieli_build/build_plan.py")
 if(EXISTS "${JIELI_BUILD_PLAN_SCRIPT}"
         AND DOT_CONFIG_DIR AND TOP_SOURCE_DIR AND TOP_BINARY_DIR)
-    if(TOS_PYTHON AND IS_ABSOLUTE "${TOS_PYTHON}")
-        set(JIELI_BUILD_PLAN_PYTHON "${TOS_PYTHON}")
+    execute_process(
+        COMMAND
+            "${JIELI_BUILD_PLAN_PYTHON}" "${JIELI_BUILD_PLAN_SCRIPT}"
+            --config "${DOT_CONFIG_DIR}/${DOT_CONFIG}"
+            --open-root "${TOP_SOURCE_DIR}"
+            --build-dir "${TOP_BINARY_DIR}"
+            --bin-output-dir "${EXECUTABLE_OUTPUT_PATH}"
+        RESULT_VARIABLE JIELI_BUILD_PLAN_RESULT
+        OUTPUT_VARIABLE JIELI_BUILD_PLAN_STDOUT
+        ERROR_VARIABLE JIELI_BUILD_PLAN_STDERR
+    )
+    if(JIELI_BUILD_PLAN_RESULT)
+        message(WARNING
+            "[JIELI] shadow build plan not written: ${JIELI_BUILD_PLAN_STDERR}")
+    elseif(JIELI_BUILD_PLAN_STDERR)
+        # The resolver reports every failure as a warning and still exits 0
+        # so it can never block this configure, which leaves its stderr as
+        # the only signal that it skipped the plan.
+        message(WARNING "[JIELI] shadow build plan: ${JIELI_BUILD_PLAN_STDERR}")
     else()
-        find_program(JIELI_BUILD_PLAN_PYTHON NAMES python3 python)
-    endif()
-    if(JIELI_BUILD_PLAN_PYTHON)
-        execute_process(
-            COMMAND
-                "${JIELI_BUILD_PLAN_PYTHON}" "${JIELI_BUILD_PLAN_SCRIPT}"
-                --config "${DOT_CONFIG_DIR}/${DOT_CONFIG}"
-                --open-root "${TOP_SOURCE_DIR}"
-                --build-dir "${TOP_BINARY_DIR}"
-                --bin-output-dir "${EXECUTABLE_OUTPUT_PATH}"
-            RESULT_VARIABLE JIELI_BUILD_PLAN_RESULT
-            OUTPUT_VARIABLE JIELI_BUILD_PLAN_STDOUT
-            ERROR_VARIABLE JIELI_BUILD_PLAN_STDERR
-        )
-        if(JIELI_BUILD_PLAN_RESULT)
-            message(WARNING
-                "[JIELI] shadow build plan not written: ${JIELI_BUILD_PLAN_STDERR}")
-        elseif(JIELI_BUILD_PLAN_STDERR)
-            # The resolver reports every failure as a warning and still exits 0
-            # so it can never block this configure, which leaves its stderr as
-            # the only signal that it skipped the plan.
-            message(WARNING "[JIELI] shadow build plan: ${JIELI_BUILD_PLAN_STDERR}")
-        else()
-            message(STATUS "${JIELI_BUILD_PLAN_STDOUT}")
-        endif()
-    else()
-        message(STATUS "[JIELI] shadow build plan skipped: no absolute Python interpreter")
+        message(STATUS "${JIELI_BUILD_PLAN_STDOUT}")
     endif()
 endif()

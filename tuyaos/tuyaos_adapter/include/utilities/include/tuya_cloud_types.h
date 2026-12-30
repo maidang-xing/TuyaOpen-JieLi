@@ -517,6 +517,8 @@ typedef uint16_t TUYA_PIN_FUNC_E;
 #define  TUYA_UART3_RX       0x10D
 #define  TUYA_UART3_RTS      0x10E
 #define  TUYA_UART3_CTS      0x10F
+#define  TUYA_UART4_TX       0x110
+#define  TUYA_UART4_RX       0x111
 
 #define  TUYA_SPI0_MISO      0x200
 #define  TUYA_SPI0_MOSI      0x201

@@ -13,19 +13,26 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from tools.jieli_build.board_facts import load_board_facts
-from tools.jieli_build.build_plan import chip_probe_path, config_digest
-from tools.jieli_build.feature_map import enabled_features
-from tools.jieli_build.chip_profiles import JIELI_CHIPS, PLATFORM_ROOT
+from platform_flash_bridge import build_lock, invalidate_ota
+from tools.jieli_build.board_config import flash_image_limit
+from tools.jieli_build.build_plan import (
+    parse_config as parse_build_params,
+    read_evaluated_config,
+    resolve_board,
+)
+from tools.jieli_build.chip_profiles import JIELI_CHIPS, PLATFORM_ROOT, resolve_sdk_root
 from tools.jieli_build.errors import BuildError
 from tools.jieli_build.packaging import find_qio_artifact, run_postbuild, tuya_qio_name
+from tools.jieli_build.staging_fs import require_local
 from tools.jieli_build.sdk_overlay import build_make_command, clean_staging_tree, create_staging_tree
 from tools.jieli_build.toolchain import resolve_tool_path
 
@@ -47,54 +54,6 @@ PLAN_PLATFORM = "JIELI"
 # compiler itself and the objdump it exports to the vendor Makefile; the
 # archiver and ranlib are CMake's business.
 CONSUMED_PLAN_TOOLS = ("c_compiler", "objdump")
-
-# Set by a user, read by two phases with two different meanings -- see
-# _reject_ambiguous_sdk_root.
-SDK_ROOT_ENV = "JIELI_SDK_ROOT"
-
-
-def parse_build_params(path: Path) -> dict[str, str]:
-    """Read evaluated Kconfig values, retaining declared bools set to n.
-
-    The adapter manifest must distinguish a declared gate set to n from an
-    undefined symbol. Kconfig's ``# CONFIG_X is not set`` line carries that
-    distinction; generic consumers may still treat the resulting ``n`` as
-    false.
-    """
-    values: dict[str, str] = {}
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if line.startswith("# CONFIG_") and line.endswith(" is not set"):
-            values[line[2 : -len(" is not set")]] = "n"
-        elif line and not line.startswith("#") and "=" in line:
-            key, value = line.split("=", 1)
-            values[key.strip()] = value.strip().strip('"')
-    return values
-
-
-# The board catalog under boards/JIELI declares each board twice in Kconfig: the
-# canonical name in CONFIG_BOARD_CHOICE and a selection flag whose symbol is
-# that name upper-cased (config BOARD_CHOICE_<NAME>). Reading the pair instead
-# of hardcoding a board name is what lets a new board be added by editing
-# boards/JIELI only. Both halves are required so a stale or aliased flag cannot
-# select a board whose profile was not actually chosen.
-BOARD_CHOICE_FLAG_PREFIX = "CONFIG_BOARD_CHOICE_"
-_TRUTHY = ("y", "true", "True")
-
-
-def resolve_board_name(params: dict[str, str]) -> str | None:
-    """Return the selected Jieli board profile used by the staging hooks.
-
-    The selection is data, not code: the board name comes from the generated
-    build parameters and is confirmed by its matching Kconfig choice flag, so
-    the platform carries no per-board branch.
-    """
-    board = params.get("CONFIG_BOARD_CHOICE", "").strip()
-    if not board:
-        return None
-    if params.get(BOARD_CHOICE_FLAG_PREFIX + board.upper()) in _TRUTHY:
-        return board
-    return None
 
 
 def _same_path(left: object, right: object) -> bool:
@@ -166,19 +125,57 @@ def _plan_selection(plan: Mapping[str, Any], params: Mapping[str, str]) -> None:
         )
 
 
-def _plan_config_freshness(plan: Mapping[str, Any], build_dir: Path) -> None:
+def _verify_paths(plan: Mapping[str, Any], params: Mapping[str, str], build_dir: Path) -> None:
+    paths = plan.get("paths")
+    expected = {
+        "build_dir": build_dir,
+        "config": build_dir / CONFIG_RELATIVE,
+        "open_root": params.get("OPEN_ROOT"),
+        "bin_output_dir": params.get("BIN_OUTPUT_DIR"),
+    }
+    for key, path in expected.items():
+        if not path or not isinstance(paths, dict) or not _same_path(paths.get(key), path):
+            raise BuildError(f"build plan paths.{key} disagrees with this build; re-run configure")
+    headers = params.get("OPEN_HEADER_DIR", "").strip().replace("\\", "/")
+    first = (build_dir / "include").as_posix()
+    if not _same_path(headers[:len(first)], first) or headers[len(first):len(first)+1].strip():
+        raise BuildError("OPEN_HEADER_DIR must start with this build's include directory")
+    if not _same_path(params.get("OPEN_LIBS_DIR"), build_dir / "lib"):
+        raise BuildError("OPEN_LIBS_DIR must point to this build's library directory")
+
+
+def _verify_header(build_dir: Path, open_root: Path) -> None:
+    """Compare the evaluated section using TuyaOpen's own conversion rules."""
+    header = build_dir / "include" / "tuya_kconfig.h"
+    converter = open_root / "tools" / "kconfiglib" / "conf2h.py"
+    if not header.is_file() or not converter.is_file():
+        raise BuildError("Missing tuya_kconfig.h or conf2h.py; re-run configure")
+    # Omit the template and CMake version metadata. Never rewrite a header
+    # after TuyaOpen has already compiled its libraries against it.
+    with tempfile.TemporaryDirectory() as temp:
+        body = Path(temp) / "config.h"
+        runpy.run_path(str(converter))["conf2h"]([build_dir / CONFIG_RELATIVE], body, "")
+        expected = body.read_text(encoding="utf-8")
+    if not expected.strip() or expected not in header.read_text(encoding="utf-8"):
+        raise BuildError("tuya_kconfig.h disagrees with using.config; regenerate the project configuration")
+
+
+def _verified_config(plan: Mapping[str, Any], build_dir: Path) -> dict[str, str]:
     """Reject a plan resolved against a different evaluated config."""
     config_path = build_dir / CONFIG_RELATIVE
     if not config_path.is_file():
         raise BuildError(f"evaluated config is missing: expected {config_path}")
     recorded = plan.get("config_digest")
-    current = config_digest(config_path)
+    values, current = read_evaluated_config(config_path)
     if recorded != current:
         raise BuildError(
             f"build plan is stale: {config_path} changed after the plan was "
             f"resolved. Plan config_digest {recorded}, current config digest "
             f"{current}. Re-run configure."
         )
+    if resolve_board(values) != plan["board"] or values.get("CONFIG_CHIP_CHOICE") != plan["chip"]:
+        raise BuildError("Evaluated board or chip disagrees with the build plan; re-run configure")
+    return values
 
 
 def _required_plan_path(plan: Mapping[str, Any], key: str) -> Path:
@@ -193,26 +190,16 @@ def _required_plan_path(plan: Mapping[str, Any], key: str) -> Path:
     return Path(str(value))
 
 
-def _plan_locations(plan: Mapping[str, Any]) -> None:
+def _plan_locations(plan: Mapping[str, Any], env: Mapping[str, str]) -> None:
     """Back up the SDK and toolchain the plan names before trusting them."""
-    sdk_source_root = _required_plan_path(plan, "sdk_source_root")
-    if not sdk_source_root.is_dir():
-        raise BuildError(
-            f"build plan field sdk_source_root does not name a directory: expected "
-            f"an existing SDK source root, found {sdk_source_root}"
-        )
     chip = JIELI_CHIPS.get(plan.get("chip"))
     if chip is None:
-        raise BuildError(
-            f"build plan names unknown chip {plan.get('chip')!r}; expected one of "
-            f"{sorted(JIELI_CHIPS)}"
-        )
-    probe = chip_probe_path(chip, sdk_source_root)
-    if not probe.is_file():
-        raise BuildError(
-            f"build plan field sdk_source_root {sdk_source_root} does not carry the "
-            f"{chip.name} probe: expected {probe}"
-        )
+        raise BuildError(f"Unknown SDK chip: {plan.get('chip')!r}")
+    checkout = resolve_sdk_root(env, chip_name=chip.name)
+    if not _same_path(_required_plan_path(plan, "sdk_checkout_root"), checkout) or not _same_path(
+        _required_plan_path(plan, "sdk_source_root"), checkout / chip.sdk_source_relative
+    ):
+        raise BuildError("JIELI_SDK_ROOT changed since configure. Reconfigure before building.")
 
     toolchain_root = _required_plan_path(plan, "toolchain_root")
     if not toolchain_root.is_dir():
@@ -236,79 +223,21 @@ def _plan_locations(plan: Mapping[str, Any]) -> None:
         )
 
 
-def _plan_uart(plan: Mapping[str, Any]) -> None:
-    """The staging hooks program the log UART from the plan's resolved values."""
-    uart = plan.get("uart")
-    if not isinstance(uart, dict):
-        raise BuildError(
-            f"build plan field uart is missing: expected log_port and log_baudrate, "
-            f"found {uart!r}"
-        )
-    for name in ("log_port", "log_baudrate"):
-        if not isinstance(uart.get(name), int):
-            raise BuildError(
-                f"build plan field uart.{name} is not an integer: found "
-                f"{uart.get(name)!r}"
-            )
-
-
-def _reject_ambiguous_sdk_root(plan: Mapping[str, Any], env: Mapping[str, str]) -> None:
-    """Refuse a JIELI_SDK_ROOT the two build phases cannot read the same way.
-
-    The variable means two different directories: CMake reads it as the SDK
-    *source* root (it appends the chip profile's probe to it), while the SDK
-    resolver reads it as the SDK *checkout* root (it appends the chip's
-    sdk_source_relative to it afterwards). Where the sources live one level down
-    -- wl83 keeps them in ``sdk/`` -- no single value satisfies both, so a value
-    that is not exactly the source root the plan resolved means CMake compiled
-    against a tree this build did not stage. Rather than build the wrong SDK,
-    fail and say which value would have been consistent.
-    """
-    configured = (env.get(SDK_ROOT_ENV) or "").strip()
-    if not configured:
-        return
-    source_root = plan.get("sdk_source_root")
-    if _same_path(configured, source_root):
-        return
-    raise BuildError(
-        f"{SDK_ROOT_ENV} is set to {configured!r} but this build's SDK source root "
-        f"is {source_root!r}. The two build phases read the variable with different "
-        f"meanings -- CMake as the SDK source root, the SDK resolver as the SDK "
-        f"checkout root -- so a single value cannot serve both on a chip whose "
-        f"sources live in a subdirectory. The plan is the authority for where the "
-        f"SDK is: unset {SDK_ROOT_ENV} and re-run configure, or set it to "
-        f"{source_root!r}."
-    )
-
-
-def load_build_plan(
+def _load_build_inputs(
     param_dir: Path,
     params: Mapping[str, str],
     environ: Optional[Mapping[str, str]] = None,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], dict[str, str]]:
     """Load the plan CMake resolved for this build and prove it still applies.
 
-    The plan is the only source of the SDK and toolchain locations: nothing here
-    falls back to resolving them again, so a plan that cannot be trusted is a
-    build failure rather than a silent second opinion.
+    Reject a stale plan if the SDK selected at configure time has changed.
     """
     env = os.environ if environ is None else environ
     param_dir = Path(param_dir)
     build_dir = param_dir.parent
     plan_path = build_dir / PLAN_RELATIVE
     if not plan_path.is_file():
-        configured = (env.get(SDK_ROOT_ENV) or "").strip()
-        hint = (
-            f" {SDK_ROOT_ENV} is set to {configured!r}; unset it, because the two "
-            f"build phases read it with different meanings."
-            if configured
-            else ""
-        )
-        raise BuildError(
-            f"build plan is missing: expected {plan_path}. The configure step "
-            f"writes it, so re-run configure (remove {build_dir} and build "
-            f"again).{hint}"
-        )
+        raise BuildError(f"Missing build plan {plan_path}. Reconfigure before building.")
     try:
         plan = json.loads(plan_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
@@ -318,11 +247,16 @@ def load_build_plan(
 
     _plan_versions(plan, plan_path)
     _plan_selection(plan, params)
-    _plan_config_freshness(plan, build_dir)
-    _plan_locations(plan)
-    _plan_uart(plan)
-    _reject_ambiguous_sdk_root(plan, env)
-    return plan
+    _verify_paths(plan, params, build_dir)
+    values = _verified_config(plan, build_dir)
+    _plan_locations(plan, env)
+    _verify_header(build_dir, Path(params["OPEN_ROOT"]))
+    return plan, values
+
+
+def load_build_plan(param_dir: Path, params: Mapping[str, str], environ=None) -> dict[str, Any]:
+    """Keep plan-only callers on the same validation path as the build."""
+    return _load_build_inputs(param_dir, params, environ)[0]
 
 
 def _run(command: list[str], cwd: Path, env: dict[str, str]) -> None:
@@ -346,7 +280,7 @@ def _ensure_sufficient_nofile() -> None:
 
 def build(param_dir: Path, params: dict[str, str]) -> Path:
     _ensure_sufficient_nofile()
-    plan = load_build_plan(param_dir, params)
+    plan, config_values = _load_build_inputs(param_dir, params)
     # The plan validated the chip against the profile table, so the layout facts
     # the staging hooks need come from that same table, never from the plan.
     chip = JIELI_CHIPS[plan["chip"]]
@@ -361,78 +295,83 @@ def build(param_dir: Path, params: dict[str, str]) -> Path:
         raise BuildError("BIN_OUTPUT_DIR is missing from build parameters")
     output_dir = Path(output_dir_text)
     staging_root = output_dir.parent / "jieli-staging"
-    header_dir_text = params.get("OPEN_HEADER_DIR", "").split()
-    header_dir = Path(header_dir_text[0]) if header_dir_text else None
-    tuya_lib_dir = Path(params.get("OPEN_LIBS_DIR", ""))
+    header_dir = param_dir.parent / "include"
+    tuya_lib_dir = Path(params["OPEN_LIBS_DIR"])
     tuya_libs = tuple(
         lib if (lib.startswith("lib") and lib.endswith(".a")) else f"lib{lib}.a"
         for lib in params.get("PLATFORM_NEED_LIBS", "").split()
     )
-    facts = load_board_facts(params)
-    build_root = create_staging_tree(
+    require_local(output_dir)
+    if output_dir.resolve() != (param_dir.parent / "bin").resolve() or output_dir.resolve().is_relative_to(sdk_root.resolve()):
+        raise BuildError(f"Unexpected Jieli output directory: {output_dir}")
+    with create_staging_tree(
         sdk_root,
         staging_root,
         tuyaopen_root,
         header_dir,
         tuya_lib_dir=tuya_lib_dir,
         tuya_libs=tuya_libs or None,
-        uart_log_port=plan["uart"]["log_port"],
-        uart_log_baudrate=plan["uart"]["log_baudrate"],
         platform_root=PLATFORM_ROOT,
         chip=chip,
-        # The board's facts are ordinary Kconfig settings, so they are read
-        # from the same evaluated config as everything else. Which features
-        # are on is read the same way, which is what makes the switches in
-        # the board catalog decide what gets staged.
-        facts=facts,
-        features=enabled_features(params, has_display=facts.display is not None),
-        # build_param.config omits bools whose value is n, so it cannot tell an
-        # unset declared gate from an unknown symbol. The evaluated using.config
-        # preserves both as assignments or "is not set" comments.
-        config_values=parse_build_params(param_dir.parent / CONFIG_RELATIVE),
+        config_values=config_values,
         # The staging step runs the chip toolchain's preprocessor to prove the
         # profile it just wrote really selects the station's power mode.
         tool_dir=tool_dir,
-    )
-    # The vendor Makefile builds serially at -j1, which leaves most cores idle
-    # on the ~130 vendor objects every staging rebuild has to recompile. Default
-    # to 8 jobs; JIELI_BUILD_JOBS still overrides it per build.
-    jobs = max(1, int(os.environ.get("JIELI_BUILD_JOBS", "8")))
-    env = os.environ.copy()
-    vendor_source_root = sdk_root / chip.sdk_source_relative
-    inherited_path = env.get("PATH", "").split(os.pathsep)
-    if os.name == "nt":
-        # GnuWin32 make picks sh.exe as its recipe shell when one is on PATH.
-        # That shell mangles the Windows paths interpolated by the vendor
-        # Makefile; remove those entries so make falls back to cmd.exe.
-        inherited_path = [
-            entry
-            for entry in inherited_path
-            if entry and not os.path.exists(os.path.join(entry, "sh.exe"))
-        ]
-    env["PATH"] = os.pathsep.join(
-        (str(tool_dir), str(vendor_source_root / "tools/utils"), *inherited_path)
-    )
-    # objdump is the one tool path the plan records, so take it from there; the
-    # plan does not record objsizedump, so it is still picked by alias inside
-    # the toolchain root the plan named.
-    env["OBJDUMP"] = str(Path(plan["tools"]["objdump"]))
-    env["OBJSIZEDUMP"] = str(resolve_tool_path(tool_dir, "objsizedump"))
+    ) as build_root:
+        # The vendor Makefile builds serially at -j1, which leaves most cores idle
+        # on the ~130 vendor objects every staging rebuild has to recompile. Default
+        # to 8 jobs; JIELI_BUILD_JOBS still overrides it per build.
+        jobs = max(1, int(os.environ.get("JIELI_BUILD_JOBS", "8")))
+        env = os.environ.copy()
+        vendor_source_root = sdk_root / chip.sdk_source_relative
+        inherited_path = env.get("PATH", "").split(os.pathsep)
+        if os.name == "nt":
+            # GnuWin32 make picks sh.exe as its recipe shell when one is on PATH.
+            # That shell mangles the Windows paths interpolated by the vendor
+            # Makefile; remove those entries so make falls back to cmd.exe.
+            inherited_path = [
+                entry
+                for entry in inherited_path
+                if entry and not os.path.exists(os.path.join(entry, "sh.exe"))
+            ]
+        env["PATH"] = os.pathsep.join(
+            (str(tool_dir), str(vendor_source_root / "tools/utils"), *inherited_path)
+        )
+        # objdump is the one tool path the plan records, so take it from there; the
+        # plan does not record objsizedump, so it is still picked by alias inside
+        # the toolchain root the plan named.
+        env["OBJDUMP"] = str(Path(plan["tools"]["objdump"]))
+        env["OBJSIZEDUMP"] = str(resolve_tool_path(tool_dir, "objsizedump"))
 
-    command = build_make_command(build_root, tool_dir, jobs, chip)
-    _run(command, build_root, env)
+        command = build_make_command(build_root, tool_dir, jobs, chip)
+        _run(command, build_root, env)
 
-    tools_dir = build_root / chip.sdk_source_relative / chip.tools_relative
-    elf = build_root / chip.sdk_source_relative / chip.elf_relative
-    if not elf.is_file() or elf.stat().st_size == 0:
-        raise BuildError(f"Jieli linker did not produce {elf}")
+        tools_dir = build_root / chip.sdk_source_relative / chip.tools_relative
+        elf = build_root / chip.sdk_source_relative / chip.elf_relative
+        if not elf.is_file() or elf.stat().st_size == 0:
+            raise BuildError(f"Jieli linker did not produce {elf}")
 
-    run_postbuild(build_root, tool_dir, env, chip)
-    package = find_qio_artifact(tools_dir)
+        run_postbuild(build_root, tool_dir, env, chip)
+        package = find_qio_artifact(tools_dir)
+        if package.name == "app.bin":
+            limit = flash_image_limit(config_values)
+            size = package.stat().st_size
+            if size > limit:
+                raise BuildError(f"Raw application ({size} bytes) exceeds flash layout limit ({limit} bytes)")
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    output = output_dir / tuya_qio_name(params)
-    shutil.copy2(package, output)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        output = output_dir / tuya_qio_name(config_values)
+        require_local(output)
+        if output.parent != output_dir:
+            raise BuildError(f"Invalid Jieli artifact name: {output.name}")
+        with tempfile.NamedTemporaryFile(dir=output_dir, delete=False) as stream:
+            pending = Path(stream.name)
+        try:
+            shutil.copyfile(package, pending)
+            pending.replace(output)
+            invalidate_ota(output)
+        finally:
+            pending.unlink(missing_ok=True)
     print(f"[JIELI] artifact: {output}")
     return output
 
@@ -454,10 +393,11 @@ def main(argv: list[str]) -> int:
         param_dir = Path(argv[1])
         param_file = param_dir / "build_param.config"
         params = parse_build_params(param_file)
-        if argv[2] == "clean":
-            clean(param_dir, params)
-        else:
-            build(param_dir, params)
+        with build_lock(param_dir.parent):
+            if argv[2] == "clean":
+                clean(param_dir, params)
+            else:
+                build(param_dir, params)
     except (BuildError, OSError, ValueError) as exc:
         print(f"[JIELI] build failed: {exc}", file=sys.stderr)
         return 1

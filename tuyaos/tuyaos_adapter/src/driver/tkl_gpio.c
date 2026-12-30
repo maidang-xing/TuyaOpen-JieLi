@@ -1,3 +1,4 @@
+#include "jieli/jieli_gpio_map.h"
 #include "tkl_gpio.h"
 #include "tuya_error_code.h"
 
@@ -33,38 +34,9 @@ typedef struct {
 
 static tkl_gpio_irq_ctx_t s_irq[TKL_GPIO_PIN_MAX];
 
-/* The vendor pin space is 16 pins per port letter; both chips use that width. */
-#define JIELI_PORT_WIDTH 16u
-
-/* Return whether a flat pin number exists in the chip GPIO map. WL83 has sparse
- * C/F ports and USB pairs; WL82 exposes ports A through H. Package bonding is
- * board-specific. tkl_pinmux.c shares this check. */
 int jieli_pin_exists(uint32_t pin)
 {
-#if defined(JIELI_SELECTED_CHIP_WL83)
-    uint32_t port = pin / JIELI_PORT_WIDTH;
-    uint32_t bit = pin % JIELI_PORT_WIDTH;
-
-    switch (port) {
-    case 0: /* A */
-    case 1: /* B */
-    case 3: /* D */
-    case 4: /* E */
-        return 1;
-    case 2: /* C: PC0..PC13 */
-        return bit < 14u;
-    case 5: /* F: PF0..PF5 */
-        return bit < 6u;
-    case 6: /* FUSB: only DPA/DMA are defined */
-        return bit < 2u;
-    case 7: /* HUSB: only DPB/DMB are defined */
-        return bit < 2u;
-    default:
-        return 0;
-    }
-#else /* JIELI_SELECTED_CHIP_WL82 */
-    return pin < 128u;
-#endif
+    return JIELI_PIN_EXISTS(pin);
 }
 
 static int tkl_gpio_valid(TUYA_GPIO_NUM_E pin_id)

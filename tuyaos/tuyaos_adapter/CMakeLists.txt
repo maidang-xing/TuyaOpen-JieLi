@@ -9,36 +9,37 @@ elseif(CONFIG_CHIP_CHOICE STREQUAL "wl83")
     # driver/system trees. Mirror the include set the staged audio profile
     # gives the same translation unit (tools/jieli_build/audio_profile.py).
     set(JIELI_ADAPTER_CHIP_INCLUDES
-        ${JIELI_SDK_ROOT}/include_lib/media
-        ${JIELI_SDK_ROOT}/include_lib/media/cpu/wl83
-        ${JIELI_SDK_ROOT}/include_lib/media/cpu/wl83/asm
-        ${JIELI_SDK_ROOT}/include_lib/media/framework/include
-        ${JIELI_SDK_ROOT}/include_lib/media/cvp
-        ${JIELI_SDK_ROOT}/audio
-        ${JIELI_SDK_ROOT}/audio/cpu/wl83
-        ${JIELI_SDK_ROOT}/audio/CVP
-        ${JIELI_SDK_ROOT}/audio/common
-        ${JIELI_SDK_ROOT}/audio/effect
-        ${JIELI_SDK_ROOT}/audio/effect/spatial_effect
-        ${JIELI_SDK_ROOT}/audio/framework/include
-        ${JIELI_SDK_ROOT}/audio/interface
-        ${JIELI_SDK_ROOT}/audio/interface/includes
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/driver/cpu/wl83/asm
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/media
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/media/cpu/wl83
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/media/cpu/wl83/asm
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/media/framework/include
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/media/cvp
+        ${JIELI_SDK_SOURCE_ROOT}/audio
+        ${JIELI_SDK_SOURCE_ROOT}/audio/cpu/wl83
+        ${JIELI_SDK_SOURCE_ROOT}/audio/CVP
+        ${JIELI_SDK_SOURCE_ROOT}/audio/common
+        ${JIELI_SDK_SOURCE_ROOT}/audio/effect
+        ${JIELI_SDK_SOURCE_ROOT}/audio/effect/spatial_effect
+        ${JIELI_SDK_SOURCE_ROOT}/audio/framework/include
+        ${JIELI_SDK_SOURCE_ROOT}/audio/interface
+        ${JIELI_SDK_SOURCE_ROOT}/audio/interface/includes
         # The vendor headers reach app_config.h / board_config.h with quoted
         # includes. The staged Makefile resolves them to the demo app's copies
         # because the vendor INCLUDES block lists the demo dirs before the
         # profile's wifi_camera dirs; keep the same precedence here or the
         # wifi_camera board chain (lcd_board_cfg_template.h) leaks in.
-        ${JIELI_SDK_ROOT}/apps
-        ${JIELI_SDK_ROOT}/apps/demo/demo_hello/include
-        ${JIELI_SDK_ROOT}/apps/demo/demo_hello/board/wl83
-        ${JIELI_SDK_ROOT}/include_lib/system/os
-        ${JIELI_SDK_ROOT}/apps/common/system
-        ${JIELI_SDK_ROOT}/apps/wifi_camera/include
-        ${JIELI_SDK_ROOT}/apps/wifi_camera/board/wl83
+        ${JIELI_SDK_SOURCE_ROOT}/apps
+        ${JIELI_SDK_SOURCE_ROOT}/apps/demo/demo_hello/include
+        ${JIELI_SDK_SOURCE_ROOT}/apps/demo/demo_hello/board/wl83
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/system/os
+        ${JIELI_SDK_SOURCE_ROOT}/apps/common/system
+        ${JIELI_SDK_SOURCE_ROOT}/apps/wifi_camera/include
+        ${JIELI_SDK_SOURCE_ROOT}/apps/wifi_camera/board/wl83
         # tkl_display.c drives the vendor LCD/DSI stack, whose public headers
         # live outside include_lib.
-        ${JIELI_SDK_ROOT}/apps/common/lcd/include
-        ${JIELI_SDK_ROOT}/apps/common/lcd/lcd_driver
+        ${JIELI_SDK_SOURCE_ROOT}/apps/common/lcd/include
+        ${JIELI_SDK_SOURCE_ROOT}/apps/common/lcd/lcd_driver
     )
 else()
     message(FATAL_ERROR "JIELI requires CONFIG_CHIP_CHOICE to be wl82 or wl83")
@@ -117,6 +118,13 @@ foreach(source_line IN LISTS JIELI_ADAPTER_RELATIVE_SRC)
             message(FATAL_ERROR "Invalid adapter source gate '${gate}' in adapter_sources.txt: ${source_line}")
         endif()
         jieli_lookup_evaluated_config("${gate}" gate_value)
+        if(gate STREQUAL "CONFIG_ENABLE_TAL_AUDIO" AND gate_value STREQUAL "")
+            # Kconfig omits the dependent option when audio is disabled.
+            jieli_lookup_evaluated_config("CONFIG_ENABLE_AUDIO" audio_value)
+            if(audio_value STREQUAL "n")
+                set(gate_value "n")
+            endif()
+        endif()
         if(gate_value STREQUAL "")
             list(FIND JIELI_OPTIONAL_ADAPTER_SOURCE_GATES "${gate}" optional_gate_index)
             if(optional_gate_index EQUAL -1)
@@ -140,7 +148,7 @@ foreach(source_line IN LISTS JIELI_ADAPTER_RELATIVE_SRC)
            CONFIG_CHIP_CHOICE STREQUAL "wl83")
             message(FATAL_ERROR
                 "CONFIG_ENABLE_MCU8080 is unsupported on WL83; the Jieli MCU8080 adapter "
-                "is implemented only for AC79_DevKitBoard"
+                "requires the WL82 EMI controller"
             )
         endif()
         if(gate_value STREQUAL "n")
@@ -158,7 +166,7 @@ endforeach()
 
 file(GLOB JIELI_ADAPTER_INCLUDE_ENTRIES LIST_DIRECTORIES true
     "${CMAKE_CURRENT_LIST_DIR}/include/*")
-set(JIELI_ADAPTER_INCLUDE_DIRS)
+set(JIELI_ADAPTER_INCLUDE_DIRS "${CMAKE_CURRENT_LIST_DIR}/include")
 foreach(include_entry IN LISTS JIELI_ADAPTER_INCLUDE_ENTRIES)
     if(IS_DIRECTORY "${include_entry}")
         list(APPEND JIELI_ADAPTER_INCLUDE_DIRS "${include_entry}")
@@ -172,12 +180,6 @@ add_library(${JIELI_ADAPTER_NAME} STATIC ${JIELI_ADAPTER_SRC})
 target_compile_definitions(${JIELI_ADAPTER_NAME} PRIVATE
     "${JIELI_SELECTED_CHIP_DEFINE}=1"
 )
-jieli_lookup_evaluated_config("CONFIG_ENABLE_SPI" spi_value)
-if(spi_value STREQUAL "y")
-    target_compile_definitions(${JIELI_ADAPTER_NAME} PRIVATE CONFIG_ENABLE_SPI=1)
-elseif(NOT spi_value STREQUAL "n")
-    message(FATAL_ERROR "CONFIG_ENABLE_SPI is not a Kconfig bool: '${spi_value}'")
-endif()
 jieli_lookup_evaluated_config("CONFIG_ENABLE_WIFI" wifi_value)
 if(wifi_value STREQUAL "y")
     target_compile_definitions(${JIELI_ADAPTER_NAME} PRIVATE CONFIG_ENABLE_WIFI=1)
@@ -196,17 +198,6 @@ jieli_lookup_evaluated_config("CONFIG_JIELI_BOARD_DUAL_BANK" dual_bank_value)
 if(dual_bank_value STREQUAL "y")
     target_compile_definitions(${JIELI_ADAPTER_NAME} PRIVATE CONFIG_DOUBLE_BANK_ENABLE=1)
 endif()
-if(CONFIG_CHIP_CHOICE STREQUAL "wl83")
-    jieli_lookup_evaluated_config("CONFIG_JIELI_MIPI_DSI_PLL4_MHZ_OVERRIDE" JIELI_MIPI_DSI_PLL4_OVERRIDE)
-    if(JIELI_MIPI_DSI_PLL4_OVERRIDE MATCHES "^[0-9]+$" AND NOT JIELI_MIPI_DSI_PLL4_OVERRIDE STREQUAL "0")
-        target_compile_definitions(${JIELI_ADAPTER_NAME} PRIVATE
-            CONFIG_JIELI_MIPI_DSI_PLL4_MHZ_OVERRIDE=${JIELI_MIPI_DSI_PLL4_OVERRIDE}
-        )
-    endif()
-endif()
-if(CONFIG_CHIP_CHOICE STREQUAL "wl82" AND CONFIG_BOARD_CHOICE STREQUAL "AC79_DevKitBoard")
-    target_compile_definitions(${JIELI_ADAPTER_NAME} PRIVATE JIELI_AC79_DEVKIT_BOARD=1)
-endif()
 target_include_directories(${JIELI_ADAPTER_NAME}
     PUBLIC
         ${CMAKE_CURRENT_LIST_DIR}/include
@@ -214,24 +205,24 @@ target_include_directories(${JIELI_ADAPTER_NAME}
         ${CMAKE_CURRENT_LIST_DIR}/include/utilities/include
         ${TOP_SOURCE_DIR}/src/common/include
         ${TOP_SOURCE_DIR}/tuyaopen-core/port/tuyaopen/interface
-        ${JIELI_SDK_ROOT}/include_lib
-        ${JIELI_SDK_ROOT}/include_lib/btstack
-        ${JIELI_SDK_ROOT}/include_lib/btstack/le
-        ${JIELI_SDK_ROOT}/include_lib/btctrler
-        ${JIELI_SDK_ROOT}/include_lib/btctrler/port/${JIELI_CPU}
-        ${JIELI_SDK_ROOT}/include_lib/net
-        ${JIELI_SDK_ROOT}/include_lib/driver
-        ${JIELI_SDK_ROOT}/include_lib/driver/device
-        ${JIELI_SDK_ROOT}/include_lib/driver/cpu/${JIELI_CPU}
-        ${JIELI_SDK_ROOT}/include_lib/system
-        ${JIELI_SDK_ROOT}/include_lib/update
-        ${JIELI_SDK_ROOT}/include_lib/utils
-        ${JIELI_SDK_ROOT}/include_lib/utils/syscfg
-        ${JIELI_SDK_ROOT}/include_lib/utils/event
-        ${JIELI_SDK_ROOT}/include_lib/net/lwip_2_2_0
-        ${JIELI_SDK_ROOT}/include_lib/net/lwip_2_2_0/lwip/src/include
-        ${JIELI_SDK_ROOT}/include_lib/net/lwip_2_2_0/lwip/src/include/compat
-        ${JIELI_SDK_ROOT}/include_lib/net/lwip_2_2_0/lwip/port
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/btstack
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/btstack/le
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/btctrler
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/btctrler/port/${JIELI_CPU}
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/net
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/driver
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/driver/device
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/driver/cpu/${JIELI_CPU}
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/system
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/update
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/utils
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/utils/syscfg
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/utils/event
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/net/lwip_2_2_0
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/net/lwip_2_2_0/lwip/src/include
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/net/lwip_2_2_0/lwip/src/include/compat
+        ${JIELI_SDK_SOURCE_ROOT}/include_lib/net/lwip_2_2_0/lwip/port
 )
 
 # Implementation-private vendor trees (the chip's media/audio headers plus the
@@ -239,23 +230,18 @@ target_include_directories(${JIELI_ADAPTER_NAME}
 # They stay out of the PUBLIC set above: anything linking the adapter should
 # see its public headers, not the vendor SDK's internals.
 target_include_directories(${JIELI_ADAPTER_NAME} PRIVATE
+    ${HEADER_DIR}
+    ${JIELI_SDK_SOURCE_ROOT}/include_lib/system/generic
     ${JIELI_ADAPTER_CHIP_INCLUDES}
+    "${TOP_SOURCE_DIR}/boards/JIELI/${CONFIG_BOARD_CHOICE}"
 )
 
-# The board's audio_config.h carries the JIELI_AUDIO_* mic routing macros the
-# wl83 capture path reads. The staged vendor Makefile force-includes it for
-# this object (audio_profile.py per_file_flags); mirror that here. The board
-# CMakeLists exports the header path as JIELI_BOARD_AUDIO_CONFIG.
-# Missing it is not survivable: the capture path would compile against the
-# fallback JIELI_AUDIO_MIC_CHANNEL_MAP -> AUDIO_ADC_MIC_CH (all channels),
-# which trips the vendor's audio_adc_mic_open ch err check and reboots the
-# board — so fail the configure step instead of silently degrading.
-if(CONFIG_CHIP_CHOICE STREQUAL "wl83" AND NOT EXISTS "${JIELI_BOARD_AUDIO_CONFIG}")
-    message(FATAL_ERROR
-        "JIELI wl83 board did not export JIELI_BOARD_AUDIO_CONFIG: the wl83 "
-        "capture path needs the board's audio_config.h mic routing macros")
-endif()
-if(JIELI_BOARD_AUDIO_CONFIG AND EXISTS "${JIELI_BOARD_AUDIO_CONFIG}")
+# Resolve the header from the selected board, just as the native build does.
+if(CONFIG_ENABLE_AUDIO)
+    set(JIELI_BOARD_AUDIO_CONFIG "${TOP_SOURCE_DIR}/boards/JIELI/${CONFIG_BOARD_CHOICE}/audio_config.h")
+    if(NOT EXISTS "${JIELI_BOARD_AUDIO_CONFIG}")
+        message(FATAL_ERROR "Missing board audio routing: ${JIELI_BOARD_AUDIO_CONFIG}")
+    endif()
     foreach(source IN LISTS JIELI_ADAPTER_SRC)
         if(source MATCHES "tkl_audio\\.c$")
             set_source_files_properties("${source}" PROPERTIES

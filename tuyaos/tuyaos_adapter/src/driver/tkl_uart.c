@@ -1,3 +1,4 @@
+#include "jieli/jieli_gpio_map.h"
 #include "tkl_uart.h"
 #include "tkl_semaphore.h"
 #include "tkl_system.h"
@@ -8,10 +9,14 @@
 
 #include "device.h"
 #include "uart.h"
-#include "jieli_pinmux_internal.h"
+#include "jieli/jieli_pinmux_internal.h"
 #include "system/os/pthread.h"
 
-#define TKL_UART_PORT_MAX 2
+#if defined(JIELI_SELECTED_CHIP_WL83)
+#define TKL_UART_PORT_MAX 5
+#else
+#define TKL_UART_PORT_MAX 3
+#endif
 
 /* The SDK receives into a registered circular buffer. Its uart_test.c uses a
  * 1 KiB, 32-byte-aligned buffer; opening without one leaves RX without storage.
@@ -72,13 +77,6 @@ static int jieli_uart_worker_running(uint8_t port_id)
     return running;
 }
 
-static void jieli_uart_worker_exited(uint8_t port_id)
-{
-    if (jieli_uart_lock(port_id) != OPRT_OK) return;
-    s_uart_rx_thread[port_id] = NULL;
-    jieli_uart_unlock(port_id);
-}
-
 static TUYA_UART_IRQ_CB jieli_uart_rx_callback(uint8_t port_id)
 {
     TUYA_UART_IRQ_CB callback;
@@ -92,34 +90,70 @@ static TUYA_UART_IRQ_CB jieli_uart_rx_callback(uint8_t port_id)
  * tkl_uart_deinit() clears it whichever backend is built. */
 static volatile uint8_t s_uart_rx_active[TKL_UART_PORT_MAX];
 
-#if defined(JIELI_SELECTED_CHIP_WL83)
-/* TuyaOpen's logical UART1 is JieLi UART2 on WL83. Keep the device's complete
- * platform data local to this adapter so its registration has one owner. PB4
- * and PB5 are the board's J26 Multi Port pads; flow control is unsupported by
- * this TKL API, so do not claim the vendor demo's PA4/PA5 RTS/CTS pins. */
-static struct uart_platform_data s_uart2_pd = {
-    .irq = IRQ_UART2_IDX,
-    .flow_ctl_enable = 0,
-    .rts_hw_enable = 0,
-    .rts_idle_level = 0,
-    .cts_idle_level = 0,
-    .rx_thresh = 80,
-    .disable_tx_irq = 0,
-    .disable_rx_irq = 0,
-    .disable_ot_irq = 0,
-    .tx_pin_hd_level = GPIO_DRIVE_STRENGTH_8p0mA,
-    .tx_pin = IO_PORTB_04,
-    .rx_pin = IO_PORTB_05,
-    .rts_pin = -1,
-    .cts_pin = -1,
-    .flags = 0,
-    .baudrate = 1000000,
-    .max_continue_recv_cnt = 1024,
-    .idle_sys_clk_cnt = 500000,
-    .parity = UART_PARITY_DISABLE,
-};
+/* Decide to retire and unpublish atomically with callback registration. */
+static int jieli_uart_worker_active(uint8_t port_id)
+{
+    if (jieli_uart_lock(port_id) != OPRT_OK) return 0;
+    int active = s_uart_rx_active[port_id];
+    if (!active) s_uart_rx_thread[port_id] = NULL;
+    jieli_uart_unlock(port_id);
+    return active;
+}
 
-REGISTER_DEVICE(uart2_node) = {"uart2", &uart_dev_ops, &s_uart2_pd};
+#if defined(JIELI_SELECTED_CHIP_WL83)
+/* Only register application UARTs. The staged SDK registers the log port. */
+#define JIELI_UART_DEVICE(n, tx, rx)                                                                                   \
+    static struct uart_platform_data s_uart##n##_pd = {                                                               \
+        .irq = IRQ_UART##n##_IDX, .rx_thresh = 80, .tx_pin_hd_level = GPIO_DRIVE_STRENGTH_8p0mA,                       \
+        .tx_pin = (tx), .rx_pin = (rx), .rts_pin = -1, .cts_pin = -1, .baudrate = 1000000,                            \
+        .max_continue_recv_cnt = 1024, .idle_sys_clk_cnt = 500000, .parity = UART_PARITY_DISABLE,                       \
+    };                                                                                                                \
+    REGISTER_DEVICE(uart##n##_node) = {"uart" #n, &uart_dev_ops, &s_uart##n##_pd}
+
+#if JIELI_BOARD_LOG_UART_PORT != 0
+JIELI_UART_DEVICE(0, -1, -1);
+#endif
+#if JIELI_BOARD_LOG_UART_PORT != 1 && defined(JIELI_BOARD_UART1_TX_PIN)
+JIELI_CHECK_PIN(JIELI_BOARD_UART1_TX_PIN);
+JIELI_CHECK_PIN(JIELI_BOARD_UART1_RX_PIN);
+_Static_assert(JIELI_BOARD_UART1_TX_PIN != JIELI_BOARD_UART1_RX_PIN, "UART1 needs distinct pins");
+JIELI_UART_DEVICE(1, JIELI_BOARD_UART1_TX_PIN, JIELI_BOARD_UART1_RX_PIN);
+#endif
+#if JIELI_BOARD_LOG_UART_PORT != 2 && defined(JIELI_BOARD_UART2_TX_PIN)
+JIELI_CHECK_PIN(JIELI_BOARD_UART2_TX_PIN);
+JIELI_CHECK_PIN(JIELI_BOARD_UART2_RX_PIN);
+_Static_assert(JIELI_BOARD_UART2_TX_PIN != JIELI_BOARD_UART2_RX_PIN, "UART2 needs distinct pins");
+JIELI_UART_DEVICE(2, JIELI_BOARD_UART2_TX_PIN, JIELI_BOARD_UART2_RX_PIN);
+#endif
+#if JIELI_BOARD_LOG_UART_PORT != 3
+JIELI_UART_DEVICE(3, -1, -1);
+#endif
+#if JIELI_BOARD_LOG_UART_PORT != 4
+JIELI_UART_DEVICE(4, -1, -1);
+#endif
+#undef JIELI_UART_DEVICE
+
+static struct uart_platform_data *jieli_wl83_uart_pd(TUYA_UART_NUM_E port_id)
+{
+    switch (port_id) {
+#if JIELI_BOARD_LOG_UART_PORT != 0
+    case TUYA_UART_NUM_0: return &s_uart0_pd;
+#endif
+#if JIELI_BOARD_LOG_UART_PORT != 1 && defined(JIELI_BOARD_UART1_TX_PIN)
+    case TUYA_UART_NUM_1: return &s_uart1_pd;
+#endif
+#if JIELI_BOARD_LOG_UART_PORT != 2 && defined(JIELI_BOARD_UART2_TX_PIN)
+    case TUYA_UART_NUM_2: return &s_uart2_pd;
+#endif
+#if JIELI_BOARD_LOG_UART_PORT != 3
+    case TUYA_UART_NUM_3: return &s_uart3_pd;
+#endif
+#if JIELI_BOARD_LOG_UART_PORT != 4
+    case TUYA_UART_NUM_4: return &s_uart4_pd;
+#endif
+    default: return NULL; /* SDK-owned debug UART */
+    }
+}
 
 /* ISR only posts a semaphore: dev_read() takes a mutex and is unsafe in IRQ
  * context. Separate trampolines identify the port; RX and OT cover bursts and
@@ -141,10 +175,20 @@ static void jieli_uart_irq_dispatch(uint8_t port_id, uart_irq_event_t event)
 
 static void jieli_uart_irq_event_cb_0(uart_irq_event_t event) { jieli_uart_irq_dispatch(0u, event); }
 static void jieli_uart_irq_event_cb_1(uart_irq_event_t event) { jieli_uart_irq_dispatch(1u, event); }
+#if defined(JIELI_SELECTED_CHIP_WL83)
+static void jieli_uart_irq_event_cb_2(uart_irq_event_t event) { jieli_uart_irq_dispatch(2u, event); }
+static void jieli_uart_irq_event_cb_3(uart_irq_event_t event) { jieli_uart_irq_dispatch(3u, event); }
+static void jieli_uart_irq_event_cb_4(uart_irq_event_t event) { jieli_uart_irq_dispatch(4u, event); }
+#endif
 
 static void (*const s_uart_irq_event_cb[TKL_UART_PORT_MAX])(uart_irq_event_t) = {
     jieli_uart_irq_event_cb_0,
     jieli_uart_irq_event_cb_1,
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    jieli_uart_irq_event_cb_2,
+    jieli_uart_irq_event_cb_3,
+    jieli_uart_irq_event_cb_4,
+#endif
 };
 
 /* Runs the TAL receive callback in task context. TAL's callback drains the port
@@ -153,50 +197,76 @@ static void jieli_uart_rx_task(void *arg)
 {
     uint8_t port_id = (uint8_t)(uintptr_t)arg;
 
-    while (s_uart_rx_active[port_id]) {
+    while (jieli_uart_worker_active(port_id)) {
         if (tkl_semaphore_wait(s_uart_rx_sem[port_id], TKL_SEM_WAIT_FOREVER) != OPRT_OK) {
             continue;
         }
         if (!s_uart_rx_active[port_id]) {
-            break;
+            continue;
         }
         TUYA_UART_IRQ_CB callback = jieli_uart_rx_callback(port_id);
         if (callback != NULL) {
             callback((TUYA_UART_NUM_E)port_id);
         }
     }
-    /* Allow a later init/registration to start a fresh task. */
-    jieli_uart_worker_exited(port_id);
 }
 #else /* JIELI_SELECTED_CHIP_WL82 */
-/* TuyaOpen's logical UART1 is the SDK's uart2 on WL82. It is opt-in
- * (JIELI_BOARD_UART1_ENABLE) because opening that block stops the vendor debug
- * console on this SDK: output stops on PB3 and does not appear on the uart2
- * pins either, so a board can have a second UART or logs, not both.
- *
- * The pins are the block's fixed group, PH2/PH3. PH2 is also the PWM0 timer
- * output, so those two are mutually exclusive as well. PORT_REMAP was tried and
- * behaves exactly like the fixed group. */
-#if defined(TUYA_BOARD_UART1_ENABLE)
-#ifndef TUYA_BOARD_UART1_TX_PIN
-#define TUYA_BOARD_UART1_TX_PIN IO_PORTH_02
-#endif
-#ifndef TUYA_BOARD_UART1_RX_PIN
-#define TUYA_BOARD_UART1_RX_PIN IO_PORTH_03
-#endif
-
+/* WL82 UART2 uses PH2/PH3 and interrupts vendor debug output. */
 #include "asm/gpio.h"
 #include "asm/uart.h"
+#include "system/generic/printf.h"
 
-#if TUYA_BOARD_UART1_TX_PIN != IO_PORTH_02 || TUYA_BOARD_UART1_RX_PIN != IO_PORTH_03
-#error "WL82 uart2 only drives its PH2/PH3 group; TUYA_BOARD_UART1_TX/RX_PIN cannot move it"
+#if JIELI_BOARD_LOG_UART_PORT != 0 && (!defined(JIELI_BOARD_SERVICE_UART_PORT) || JIELI_BOARD_SERVICE_UART_PORT != 0)
+#define JIELI_WL82_APP_UART0
+static struct uart_platform_data s_uart0_pd = {
+    .baudrate = 115200,
+    .tx_pin = -1,
+    .rx_pin = -1,
+    .max_continue_recv_cnt = 1024,
+    .idle_sys_clk_cnt = 500000,
+    .clk_src = PLL_48M,
+    .irq = IRQ_UART0_IDX,
+    .rts_pin = -1,
+    .cts_pin = -1,
+};
+REGISTER_DEVICE(uart0_node) = {"uart0", &uart_dev_ops, (void *)&s_uart0_pd};
+#endif
+
+#if JIELI_BOARD_LOG_UART_PORT != 1 && defined(JIELI_BOARD_UART1_TX_PIN) && JIELI_BOARD_SERVICE_UART_PORT != 1
+#if defined(ENABLE_UART) && defined(ENABLE_PWM)
+#define JIELI_UART1_USES_OUTPUT2
+#endif
+JIELI_CHECK_PIN(JIELI_BOARD_UART1_TX_PIN);
+JIELI_CHECK_PIN(JIELI_BOARD_UART1_RX_PIN);
+_Static_assert(JIELI_BOARD_UART1_TX_PIN != JIELI_BOARD_UART1_RX_PIN, "UART1 needs distinct pins");
+static const struct uart_platform_data s_uart1_pd = {
+    .baudrate = 115200,
+    .port = PORT_REMAP,
+    .output_channel = OUTPUT_CHANNEL2,
+    .input_channel = INPUT_CHANNEL2,
+    .tx_pin = JIELI_BOARD_UART1_TX_PIN,
+    .rx_pin = JIELI_BOARD_UART1_RX_PIN,
+    .max_continue_recv_cnt = 1024,
+    .idle_sys_clk_cnt = 500000,
+    .clk_src = PLL_48M,
+    .irq = IRQ_UART1_IDX,
+    .rts_pin = -1,
+    .cts_pin = -1,
+};
+REGISTER_DEVICE(uart1_node) = {"uart1", &uart_dev_ops, (void *)&s_uart1_pd};
+#endif
+
+#if defined(ENABLE_JIELI_UART2)
+
+#if JIELI_BOARD_UART2_TX_PIN != IO_PORTH_02 || JIELI_BOARD_UART2_RX_PIN != IO_PORTH_03
+#error "WL82 uart2 only drives its PH2/PH3 group; JIELI_BOARD_UART2_TX/RX_PIN cannot move it"
 #endif
 
 static const struct uart_platform_data s_uart2_pd = {
     .baudrate = 115200,
     .port = PORTH_2_3,
-    .tx_pin = TUYA_BOARD_UART1_TX_PIN,
-    .rx_pin = TUYA_BOARD_UART1_RX_PIN,
+    .tx_pin = JIELI_BOARD_UART2_TX_PIN,
+    .rx_pin = JIELI_BOARD_UART2_RX_PIN,
     .max_continue_recv_cnt = 1024,
     .idle_sys_clk_cnt = 500000,
     .clk_src = PLL_48M,
@@ -206,7 +276,7 @@ static const struct uart_platform_data s_uart2_pd = {
     .cts_pin = -1,
 };
 REGISTER_DEVICE(uart2_node) = {"uart2", &uart_dev_ops, (void *)&s_uart2_pd};
-#endif /* TUYA_BOARD_UART1_ENABLE */
+#endif /* ENABLE_JIELI_UART2 */
 
 /* WL82 exposes no IRQ-event callback. Poll unread-byte count every 10 ms and
  * notify TAL in task context; the SDK's awtk caller confirms GET_RECV_CNT uses
@@ -221,25 +291,6 @@ REGISTER_DEVICE(uart2_node) = {"uart2", &uart_dev_ops, (void *)&s_uart2_pd};
 /* jieli_uart_wl82_recv_cnt() and jieli_uart_poll_task() are defined after
  * jieli_uart_ioctl(), which they call. */
 #endif
-
-static const char *jieli_uart_device_name(TUYA_UART_NUM_E port_id)
-{
-    if (port_id == 0u) {
-#if defined(TUYA_BOARD_SERVICE_UART_PORT) && (TUYA_BOARD_SERVICE_UART_PORT == 1)
-        return "uart1";
-#elif defined(TUYA_BOARD_SERVICE_UART_PORT) && (TUYA_BOARD_SERVICE_UART_PORT == 2)
-        return "uart2";
-#else
-        return "uart0";
-#endif
-    }
-#if defined(JIELI_SELECTED_CHIP_WL83) || defined(TUYA_BOARD_UART1_ENABLE)
-    if (port_id == 1u) {
-        return "uart2";
-    }
-#endif
-    return NULL;
-}
 
 static uint32_t jieli_uart_ioctl(enum jieli_uart_ioctl_cmd cmd)
 {
@@ -297,9 +348,8 @@ static int jieli_uart_wl82_recv_cnt(TUYA_UART_NUM_E port_id, uint32_t *cnt)
 static void jieli_uart_poll_task(void *arg)
 {
     uint8_t port_id = (uint8_t)(uintptr_t)arg;
-    uint32_t last = 0;
 
-    while (s_uart_rx_active[port_id]) {
+    while (jieli_uart_worker_active(port_id)) {
         uint32_t cnt = 0;
 
         if (jieli_uart_wl82_recv_cnt((TUYA_UART_NUM_E)port_id, &cnt) != 0) {
@@ -309,40 +359,67 @@ static void jieli_uart_poll_task(void *arg)
             continue;
         }
         TUYA_UART_IRQ_CB callback = jieli_uart_rx_callback(port_id);
-        if (cnt != last && callback != NULL) {
+        /* UART_GET_RECV_CNT reports pending bytes. Retry on the next
+         * timed poll if TAL could not drain them or new bytes arrived. */
+        if (cnt != 0 && callback != NULL) {
             callback((TUYA_UART_NUM_E)port_id);
-            /* TAL drained the ring in the callback; re-baseline instead of
-             * assuming it is empty. */
-            last = 0;
-            if (jieli_uart_wl82_recv_cnt((TUYA_UART_NUM_E)port_id, &last) != 0) {
-                last = 0;
-            }
-        } else {
-            last = cnt;
         }
         (void)tkl_system_sleep(TKL_UART_RX_POLL_PERIOD_MS);
     }
-    jieli_uart_worker_exited(port_id);
 }
 #endif
 
 OPERATE_RET tkl_uart_init(TUYA_UART_NUM_E port_id, TUYA_UART_BASE_CFG_T *cfg)
 {
-    const char *device_name;
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    static const char *const devices[TKL_UART_PORT_MAX] = {"uart0", "uart1", "uart2", "uart3", "uart4"};
+#else
+    static const char *const devices[TKL_UART_PORT_MAX] = {
+        [0] = "uart0",
+#if JIELI_BOARD_LOG_UART_PORT == 1 || JIELI_BOARD_SERVICE_UART_PORT == 1 || defined(JIELI_BOARD_UART1_TX_PIN)
+        [1] = "uart1",
+#endif
+#if JIELI_BOARD_LOG_UART_PORT == 2 || JIELI_BOARD_SERVICE_UART_PORT == 2 || defined(ENABLE_JIELI_UART2)
+        [2] = "uart2",
+#endif
+    };
+#endif
 
-    if (port_id >= TUYA_UART_NUM_MAX || port_id >= TKL_UART_PORT_MAX || cfg == NULL) {
+    if ((unsigned)port_id >= TUYA_UART_NUM_MAX || (unsigned)port_id >= TKL_UART_PORT_MAX || cfg == NULL) {
         return OPRT_INVALID_PARM;
     }
-    /* The registered JieLi UART device API only exposes baud-rate control;
-     * framing and hardware flow control are fixed by the SDK. Do not report a
-     * successful init for settings the backend cannot apply. */
     if (cfg->baudrate == 0u || cfg->databits != TUYA_UART_DATA_LEN_8BIT ||
-        cfg->stopbits != TUYA_UART_STOP_LEN_1BIT ||
-        cfg->parity != TUYA_UART_PARITY_TYPE_NONE || cfg->flowctrl != TUYA_UART_FLOWCTRL_NONE) {
+        cfg->stopbits != TUYA_UART_STOP_LEN_1BIT) {
         return OPRT_NOT_SUPPORTED;
     }
-    device_name = jieli_uart_device_name(port_id);
-    if (device_name == NULL) {
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    {
+        struct uart_platform_data *pd = jieli_wl83_uart_pd(port_id);
+        if (pd == NULL) {
+            if (port_id != JIELI_BOARD_LOG_UART_PORT) return OPRT_NOT_SUPPORTED;
+            if (cfg->parity != TUYA_UART_PARITY_TYPE_NONE || cfg->flowctrl != TUYA_UART_FLOWCTRL_NONE) {
+                return OPRT_NOT_SUPPORTED;
+            }
+        } else {
+            if (cfg->parity != TUYA_UART_PARITY_TYPE_NONE &&
+                cfg->parity != TUYA_UART_PARITY_TYPE_ODD &&
+                cfg->parity != TUYA_UART_PARITY_TYPE_EVEN) {
+                return OPRT_NOT_SUPPORTED;
+            }
+            if (cfg->flowctrl != TUYA_UART_FLOWCTRL_NONE &&
+                !(cfg->flowctrl == TUYA_UART_FLOWCTRL_RTSCTS && pd->rts_pin >= 0 && pd->cts_pin >= 0)) {
+                return OPRT_NOT_SUPPORTED;
+            }
+        }
+    }
+#else
+    if (!devices[port_id]) return OPRT_NOT_SUPPORTED;
+    if (cfg->parity != TUYA_UART_PARITY_TYPE_NONE || cfg->flowctrl != TUYA_UART_FLOWCTRL_NONE) {
+        return OPRT_NOT_SUPPORTED;
+    }
+#endif
+    /* Never let an application re-clock the live debug console. */
+    if (port_id == JIELI_BOARD_LOG_UART_PORT && cfg->baudrate != JIELI_UART_LOG_BAUDRATE) {
         return OPRT_NOT_SUPPORTED;
     }
     if (jieli_uart_lock((uint8_t)port_id) != OPRT_OK) return OPRT_COM_ERROR;
@@ -351,6 +428,22 @@ OPERATE_RET tkl_uart_init(TUYA_UART_NUM_E port_id, TUYA_UART_BASE_CFG_T *cfg)
         return OPRT_COM_ERROR;
     }
     if (s_uart_handles[port_id] != NULL) {
+#if defined(JIELI_SELECTED_CHIP_WL83)
+        struct uart_platform_data *pd = jieli_wl83_uart_pd(port_id);
+        if (pd != NULL) {
+            uint8_t want_parity = UART_PARITY_DISABLE;
+            uint8_t want_flow = (cfg->flowctrl == TUYA_UART_FLOWCTRL_RTSCTS) ? 1u : 0u;
+            if (cfg->parity == TUYA_UART_PARITY_TYPE_ODD) {
+                want_parity = UART_PARITY_ODD;
+            } else if (cfg->parity == TUYA_UART_PARITY_TYPE_EVEN) {
+                want_parity = UART_PARITY_EVEN;
+            }
+            if (pd->parity != want_parity || pd->flow_ctl_enable != want_flow) {
+                jieli_uart_unlock((uint8_t)port_id);
+                return OPRT_NOT_SUPPORTED;
+            }
+        }
+#endif
         /* Re-init applies the requested baud instead of claiming a changed
          * configuration succeeded while leaving the old baud in place. */
         OPERATE_RET ret = dev_ioctl(s_uart_handles[port_id],
@@ -361,14 +454,81 @@ OPERATE_RET tkl_uart_init(TUYA_UART_NUM_E port_id, TUYA_UART_BASE_CFG_T *cfg)
         return ret;
     }
 
-    s_uart_handles[port_id] = dev_open(device_name, NULL);
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    {
+        struct uart_platform_data *pd = jieli_wl83_uart_pd(port_id);
+        if (pd != NULL) {
+            /* Resolve on every open so releasing a custom route restores the default. */
+            int claim = 1;
+#if defined(TUYA_UART_CLI_PORT)
+            if (port_id == TUYA_UART_CLI_PORT) {
+                /* UART1/2 already have their board pins in the device record. */
+#ifdef JIELI_BOARD_CLI_TX_PIN
+                JIELI_CHECK_PIN(JIELI_BOARD_CLI_TX_PIN);
+                JIELI_CHECK_PIN(JIELI_BOARD_CLI_RX_PIN);
+                pd->tx_pin = JIELI_BOARD_CLI_TX_PIN;
+                pd->rx_pin = JIELI_BOARD_CLI_RX_PIN;
+#endif
+                claim = 0;
+            }
+#endif
+            if (claim && jieli_pinmux_uart_claim(port_id, &pd->tx_pin, &pd->rx_pin) != OPRT_OK) {
+                jieli_uart_unlock((uint8_t)port_id);
+                return OPRT_INVALID_PARM;
+            }
+#if defined(TUYA_UART_CLI_PORT)
+            if (port_id != TUYA_UART_CLI_PORT && (jieli_console_pin(pd->tx_pin) || jieli_console_pin(pd->rx_pin))) {
+                jieli_uart_unlock((uint8_t)port_id);
+                return OPRT_NOT_SUPPORTED;
+            }
+#endif
+            if (jieli_media_pin_reserved((unsigned)pd->tx_pin) ||
+                jieli_media_pin_reserved((unsigned)pd->rx_pin)) {
+                jieli_uart_unlock((uint8_t)port_id);
+                return OPRT_NOT_SUPPORTED;
+            }
+            switch (cfg->parity) {
+            case TUYA_UART_PARITY_TYPE_NONE: pd->parity = UART_PARITY_DISABLE; break;
+            case TUYA_UART_PARITY_TYPE_ODD:  pd->parity = UART_PARITY_ODD; break;
+            case TUYA_UART_PARITY_TYPE_EVEN: pd->parity = UART_PARITY_EVEN; break;
+            default: break;
+            }
+            if (cfg->flowctrl == TUYA_UART_FLOWCTRL_RTSCTS) {
+                pd->flow_ctl_enable = 1;
+                pd->rts_hw_enable = 1;
+            } else {
+                pd->flow_ctl_enable = 0;
+                pd->rts_hw_enable = 0;
+            }
+        }
+    }
+#endif
+#ifdef JIELI_WL82_APP_UART0
+    if (port_id == TUYA_UART_NUM_0) {
+        int group = jieli_wl82_uart0_claim(&s_uart0_pd.tx_pin, &s_uart0_pd.rx_pin);
+        if (group < 0) {
+            jieli_uart_unlock(0);
+            return OPRT_INVALID_PARM;
+        }
+        s_uart0_pd.port = PORT_MIN_NUM + group;
+    }
+#endif
+#ifdef JIELI_UART1_USES_OUTPUT2
+    if (port_id == TUYA_UART_NUM_1 && !__sync_bool_compare_and_swap(&jieli_output2_busy, 0, 1)) {
+        jieli_uart_unlock((uint8_t)port_id);
+        return OPRT_RESOURCE_NOT_READY;
+    }
+#endif
+    s_uart_handles[port_id] = dev_open(devices[port_id], NULL);
     /* dev_open() may apply board defaults. Replay a saved TKL selection after
      * open and before START on both SDK families. */
     if (s_uart_handles[port_id] != NULL && jieli_pinmux_uart_apply(port_id) != OPRT_OK) {
-        dev_close(s_uart_handles[port_id]);
+        if (dev_close(s_uart_handles[port_id]) < 0) {
+            s_uart_deinit_pending[port_id] = 1u;
+            jieli_uart_unlock((uint8_t)port_id);
+            return OPRT_COM_ERROR;
+        }
         s_uart_handles[port_id] = NULL;
-        jieli_uart_unlock((uint8_t)port_id);
-        return OPRT_COM_ERROR;
     }
     if (s_uart_handles[port_id] != NULL &&
         (dev_ioctl(s_uart_handles[port_id], jieli_uart_ioctl(JIELI_UART_IOCTL_SET_CIRCULAR_BUFF_ADDR),
@@ -382,10 +542,22 @@ OPERATE_RET tkl_uart_init(TUYA_UART_NUM_E port_id, TUYA_UART_BASE_CFG_T *cfg)
          dev_ioctl(s_uart_handles[port_id], jieli_uart_ioctl(JIELI_UART_IOCTL_SET_RECV_BLOCK), 0u) != 0 ||
          dev_ioctl(s_uart_handles[port_id], jieli_uart_ioctl(JIELI_UART_IOCTL_SET_BAUDRATE), cfg->baudrate) != 0 ||
          dev_ioctl(s_uart_handles[port_id], jieli_uart_ioctl(JIELI_UART_IOCTL_START), 0u) != 0)) {
-        dev_close(s_uart_handles[port_id]);
+        if (dev_close(s_uart_handles[port_id]) < 0) {
+            s_uart_deinit_pending[port_id] = 1u;
+            jieli_uart_unlock((uint8_t)port_id);
+            return OPRT_COM_ERROR;
+        }
         s_uart_handles[port_id] = NULL;
     }
     if (s_uart_handles[port_id] == NULL) {
+#ifdef JIELI_WL82_APP_UART0
+        if (port_id == TUYA_UART_NUM_0) jieli_wl82_uart0_release();
+#endif
+#ifdef JIELI_UART1_USES_OUTPUT2
+        if (port_id == TUYA_UART_NUM_1) __sync_lock_release(&jieli_output2_busy);
+#elif defined(JIELI_SELECTED_CHIP_WL83)
+        jieli_pinmux_uart_release(port_id);
+#endif
         jieli_uart_unlock((uint8_t)port_id);
         return OPRT_OS_ADAPTER_UART_INIT_FAILED;
     }
@@ -398,7 +570,7 @@ OPERATE_RET tkl_uart_deinit(TUYA_UART_NUM_E port_id)
 #if defined(JIELI_SELECTED_CHIP_WL83)
     void *handle;
 #endif
-    if (port_id >= TUYA_UART_NUM_MAX || port_id >= TKL_UART_PORT_MAX) {
+    if ((unsigned)port_id >= TUYA_UART_NUM_MAX || (unsigned)port_id >= TKL_UART_PORT_MAX) {
         return OPRT_INVALID_PARM;
     }
     if (jieli_uart_lock((uint8_t)port_id) != OPRT_OK) return OPRT_COM_ERROR;
@@ -460,8 +632,20 @@ OPERATE_RET tkl_uart_deinit(TUYA_UART_NUM_E port_id)
     }
 
     if (jieli_uart_lock((uint8_t)port_id) != OPRT_OK) return OPRT_COM_ERROR;
-    dev_close(s_uart_handles[port_id]);
+    if (dev_close(s_uart_handles[port_id]) < 0) {
+        s_uart_deinit_running[port_id] = 0u;
+        jieli_uart_unlock((uint8_t)port_id);
+        return OPRT_COM_ERROR;
+    }
     s_uart_handles[port_id] = NULL;
+#ifdef JIELI_WL82_APP_UART0
+    if (port_id == TUYA_UART_NUM_0) jieli_wl82_uart0_release();
+#endif
+#ifdef JIELI_UART1_USES_OUTPUT2
+    if (port_id == TUYA_UART_NUM_1) __sync_lock_release(&jieli_output2_busy);
+#elif defined(JIELI_SELECTED_CHIP_WL83)
+    jieli_pinmux_uart_release(port_id);
+#endif
     s_uart_deinit_pending[port_id] = 0u;
     s_uart_deinit_running[port_id] = 0u;
     jieli_uart_unlock((uint8_t)port_id);
@@ -470,7 +654,7 @@ OPERATE_RET tkl_uart_deinit(TUYA_UART_NUM_E port_id)
 
 int tkl_uart_write(TUYA_UART_NUM_E port_id, void *buff, uint16_t len)
 {
-    if (port_id >= TUYA_UART_NUM_MAX || port_id >= TKL_UART_PORT_MAX || buff == NULL) {
+    if ((unsigned)port_id >= TUYA_UART_NUM_MAX || (unsigned)port_id >= TKL_UART_PORT_MAX || buff == NULL) {
         return OPRT_INVALID_PARM;
     }
     if (jieli_uart_lock((uint8_t)port_id) != OPRT_OK) return OPRT_COM_ERROR;
@@ -478,6 +662,18 @@ int tkl_uart_write(TUYA_UART_NUM_E port_id, void *buff, uint16_t len)
         jieli_uart_unlock((uint8_t)port_id);
         return OPRT_INVALID_PARM;
     }
+#if defined(JIELI_SELECTED_CHIP_WL82)
+    /* The WL82 debug console polls TX completion. A second DMA writer can
+     * clear that flag and race the SDK logger. Share its text output path. */
+    if (port_id == JIELI_BOARD_LOG_UART_PORT) {
+        const uint8_t *p = buff;
+        for (uint16_t i = 0; i < len; ++i) {
+            putchar(p[i]);
+        }
+        jieli_uart_unlock((uint8_t)port_id);
+        return len;
+    }
+#endif
     int ret = dev_write(s_uart_handles[port_id], buff, len);
     jieli_uart_unlock((uint8_t)port_id);
     return ret < 0 ? OPRT_OS_ADAPTER_UART_SEND_FAILED : ret;
@@ -485,7 +681,7 @@ int tkl_uart_write(TUYA_UART_NUM_E port_id, void *buff, uint16_t len)
 
 void tkl_uart_rx_irq_cb_reg(TUYA_UART_NUM_E port_id, TUYA_UART_IRQ_CB rx_cb)
 {
-    if (port_id >= TUYA_UART_NUM_MAX || port_id >= TKL_UART_PORT_MAX) {
+    if ((unsigned)port_id >= TUYA_UART_NUM_MAX || (unsigned)port_id >= TKL_UART_PORT_MAX) {
         return;
     }
     if (jieli_uart_lock((uint8_t)port_id) != OPRT_OK) return;
@@ -500,6 +696,14 @@ void tkl_uart_rx_irq_cb_reg(TUYA_UART_NUM_E port_id, TUYA_UART_IRQ_CB rx_cb)
      * notification stays unwired on that chip. */
     s_uart_rx_cb[port_id] = rx_cb;
     if (rx_cb == NULL || s_uart_handles[port_id] == NULL) {
+        s_uart_rx_active[port_id] = 0u;
+        if (s_uart_handles[port_id] != NULL) {
+            (void)dev_ioctl(s_uart_handles[port_id],
+                            jieli_uart_ioctl(JIELI_UART_IOCTL_SET_IRQ_EVENT_CB), 0u);
+        }
+        if (s_uart_rx_sem[port_id] != NULL) {
+            (void)tkl_semaphore_post(s_uart_rx_sem[port_id]);
+        }
         jieli_uart_unlock((uint8_t)port_id);
         return;
     }
@@ -519,15 +723,21 @@ void tkl_uart_rx_irq_cb_reg(TUYA_UART_NUM_E port_id, TUYA_UART_IRQ_CB rx_cb)
                               jieli_uart_rx_task, (void *)(uintptr_t)port_id) != OPRT_OK) {
             s_uart_rx_active[port_id] = 0;
             s_uart_rx_thread[port_id] = NULL;
+            s_uart_rx_cb[port_id] = NULL;
             jieli_uart_unlock((uint8_t)port_id);
             return;
         }
     }
-    (void)dev_ioctl(s_uart_handles[port_id], jieli_uart_ioctl(JIELI_UART_IOCTL_SET_IRQ_EVENT_CB),
-                    (u32)(uintptr_t)s_uart_irq_event_cb[port_id]);
+    if (dev_ioctl(s_uart_handles[port_id], jieli_uart_ioctl(JIELI_UART_IOCTL_SET_IRQ_EVENT_CB),
+                  (u32)(uintptr_t)s_uart_irq_event_cb[port_id]) < 0) {
+        s_uart_rx_active[port_id] = 0;
+        s_uart_rx_cb[port_id] = NULL;
+        (void)tkl_semaphore_post(s_uart_rx_sem[port_id]);
+    }
 #else
     s_uart_rx_cb[port_id] = rx_cb;
     if (rx_cb == NULL || s_uart_handles[port_id] == NULL) {
+        s_uart_rx_active[port_id] = 0u;
         jieli_uart_unlock((uint8_t)port_id);
         return;
     }
@@ -555,7 +765,7 @@ void tkl_uart_tx_irq_cb_reg(TUYA_UART_NUM_E port_id, TUYA_UART_IRQ_CB tx_cb)
 
 int tkl_uart_read(TUYA_UART_NUM_E port_id, void *buff, uint16_t len)
 {
-    if (port_id >= TUYA_UART_NUM_MAX || port_id >= TKL_UART_PORT_MAX || buff == NULL) {
+    if ((unsigned)port_id >= TUYA_UART_NUM_MAX || (unsigned)port_id >= TKL_UART_PORT_MAX || buff == NULL) {
         return OPRT_INVALID_PARM;
     }
     if (jieli_uart_lock((uint8_t)port_id) != OPRT_OK) return OPRT_COM_ERROR;

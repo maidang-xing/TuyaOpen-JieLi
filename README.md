@@ -11,20 +11,42 @@ TuyaOpen platform for JieLi AC791/WL82 and AC792N/WL83: build support, TKL adapt
 
 ## Usage
 
-Build, flash and monitor from the TuyaOpen repository root:
+Load the environment in the main repository and change to an application directory. For AC792N use `AC792N_Develop_Board.config`.
 
-```bash
-tos.py config set CONFIG_BOARD_CHOICE_AC79_DEVKITBOARD=y
+```powershell
+. .\export.ps1
+cd examples/peripherals/gpio
+tos.py config choice -d -c AC79_DevKitBoard.config --keep-build
+tos.py config get BOARD_CHOICE
 tos.py build
-tos.py flash
-tos.py monitor -p <PORT>
 ```
 
 The pi32v2 toolchain is prepared automatically: on Windows from the portable archive in this repository, on Linux downloaded once on the first build. Set `JIELI_TOOL_DIR` to use an existing installation instead.
 
+## Windows USB flashing
+
+Connect one JieLi board through its USB download port and run `tos.py flash`.
+
+| Downloader state | Action |
+| --- | --- |
+| UDISK, before writing | If the download stalls, press RESET once. |
+| Device Offline before writing | The uploader waits up to 40 seconds for one matching UBOOT device and retries once. |
+| Flash write started | Keep USB connected and do not reset the board. Write failures are never retried automatically. |
+
+The `[JIELI] reset` boot log reports the reset source and available memory. WL82 reports `VDDIO LOW` for a low-voltage reset. This alone cannot identify the external cause.
+
+## SDK location
+
+| Chip | Default checkout under `platform/JIELI/` | Source directory |
+| --- | --- | --- |
+| WL82 | `chip/wl82/AC79_AIoT_SDK` | checkout root |
+| WL83 | `chip/wl83/AC792_SDK` | `sdk/` inside the checkout |
+
+Leave `JIELI_SDK_ROOT` unset for the bundled SDK. For an external SDK set it to the checkout root before configuring, for example `$env:JIELI_SDK_ROOT = 'D:\sdk\AC792_SDK'`. Relative paths start at `platform/JIELI/`. The build checks the selected chip's board Makefile and rejects invalid overrides. Reconfigure after changing the SDK. WL82 no longer searches the old top-level directories.
+
 ## Layout
 
 - `chip/` — vendor SDK sources
-- `tuyaos/` — TKL adaptation and board configuration
+- `tuyaos/` — TKL adapters and platform entry points
 - `tools/` — build, toolchain and flashing scripts
-- `docs/jieli-tkl.md` — adaptation architecture and known hardware issues
+- [Platform maintenance](docs/jieli-maintenance.md) — adaptation architecture and known hardware issues

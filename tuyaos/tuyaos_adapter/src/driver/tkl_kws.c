@@ -10,7 +10,7 @@
 #include "tkl_system.h"
 #include "tkl_thread.h"
 
-#if defined(ENABLE_AUDIO) && (ENABLE_AUDIO == 1)
+#if defined(ENABLE_TAL_AUDIO) && (ENABLE_TAL_AUDIO == 1)
 
 /* KWS provider backed by the TAL audio subsystem archive (keyword_tflite_*).
  * That archive plays the same role here as libtutuClear does on T5: a Tuya
@@ -503,4 +503,4 @@ TKL_KWS_WAKEUP_WORD_E tkl_kws_recognize_wakeup_word(uint8_t *data, uint32_t len)
     return TKL_KWS_WAKEUP_WORD_UNKNOWN;
 }
 
-#endif /* ENABLE_AUDIO */
+#endif /* ENABLE_TAL_AUDIO */

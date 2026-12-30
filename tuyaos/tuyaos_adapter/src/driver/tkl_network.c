@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <string.h>
 
 #include <lwip/inet.h>
@@ -325,6 +326,15 @@ OPERATE_RET tkl_net_set_keepalive(int fd, const BOOL_T alive, const uint32_t idl
     (void)tkl_net_setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
     (void)tkl_net_setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intr, sizeof(intr));
     (void)tkl_net_setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+#elif defined(JIELI_SELECTED_CHIP_WL83) && defined(TCP_KEEPALIVE)
+    /* The legacy lwIP idle option is in milliseconds. The prebuilt stack
+     * retains its own probe interval and count without LWIP_TCP_KEEPALIVE. */
+    if (idle > 0 && idle <= INT_MAX / 1000u) {
+        int idle_ms = (int)(idle * 1000u);
+        (void)tkl_net_setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle_ms, sizeof(idle_ms));
+    }
+    (void)intr;
+    (void)cnt;
 #else
     (void)idle;
     (void)intr;

@@ -5,7 +5,7 @@
 
 #include "tkl_mutex.h"
 
-#if defined(ENABLE_AUDIO) && (ENABLE_AUDIO == 1)
+#if defined(ENABLE_TAL_AUDIO) && (ENABLE_TAL_AUDIO == 1)
 #include "audio_subsys_rnn_vad.h"
 #include "tkl_semaphore.h"
 #include "tkl_system.h"
@@ -49,7 +49,7 @@ typedef struct {
 static VAD_STATE_T s_vad;
 static TKL_MUTEX_HANDLE s_vad_mutex;
 
-#if defined(ENABLE_AUDIO) && (ENABLE_AUDIO == 1)
+#if defined(ENABLE_TAL_AUDIO) && (ENABLE_TAL_AUDIO == 1)
 static void *s_rnn_vad;
 static uint32_t s_rnn_vad_frames;
 /* Hysteresis values handed to the engine at its first init; a later
@@ -94,7 +94,7 @@ static void __vad_unlock(void)
     (void)tkl_mutex_unlock(s_vad_mutex);
 }
 
-#if defined(ENABLE_AUDIO) && (ENABLE_AUDIO == 1)
+#if defined(ENABLE_TAL_AUDIO) && (ENABLE_TAL_AUDIO == 1)
 static void __vad_task(void *arg);
 #endif
 
@@ -119,7 +119,7 @@ OPERATE_RET tkl_vad_init(TKL_VAD_CONFIG_T *config)
     s_vad.started = 0;
     s_vad_pcm_len = 0;
 
-#if defined(ENABLE_AUDIO) && (ENABLE_AUDIO == 1)
+#if defined(ENABLE_TAL_AUDIO) && (ENABLE_TAL_AUDIO == 1)
     if (s_rnn_vad == NULL) {
         RNN_VAD_PARAM_T param = {
             .min_speech_len      = (float)config->speech_min_ms,
@@ -207,7 +207,7 @@ OPERATE_RET tkl_vad_set_threshold(TKL_AUDIO_VAD_THRESHOLD_E level)
         __vad_unlock();
         return OPRT_RESOURCE_NOT_READY;
     }
-#if defined(ENABLE_AUDIO) && (ENABLE_AUDIO == 1)
+#if defined(ENABLE_TAL_AUDIO) && (ENABLE_TAL_AUDIO == 1)
     if (s_rnn_vad == NULL) {
         __vad_unlock();
         return OPRT_RESOURCE_NOT_READY;
@@ -225,14 +225,14 @@ OPERATE_RET tkl_vad_set_threshold(TKL_AUDIO_VAD_THRESHOLD_E level)
 
 static uint32_t __required_frame_bytes(void)
 {
-#if defined(ENABLE_AUDIO) && (ENABLE_AUDIO == 1)
+#if defined(ENABLE_TAL_AUDIO) && (ENABLE_TAL_AUDIO == 1)
     return JIELI_RNN_VAD_FRAME_BYTES;
 #else
     return (s_vad.config.sample_rate * (uint32_t)s_vad.config.frame_duration_ms / 1000u) * 2u;
 #endif
 }
 
-#if defined(ENABLE_AUDIO) && (ENABLE_AUDIO == 1)
+#if defined(ENABLE_TAL_AUDIO) && (ENABLE_TAL_AUDIO == 1)
 /* Queues one complete frame for the engine task. Caller holds s_vad_mutex.
  * The queue is bounded so a stalled consumer costs frames, not the capture
  * task's stack. */
@@ -373,7 +373,7 @@ static void __vad_accumulate(const uint8_t *data, size_t size)
             /* Clearing the length first keeps the accumulator consistent if
              * the engine ever re-enters the feed. */
             s_vad_pcm_len = 0;
-#if defined(ENABLE_AUDIO) && (ENABLE_AUDIO == 1)
+#if defined(ENABLE_TAL_AUDIO) && (ENABLE_TAL_AUDIO == 1)
             __vad_ring_push(s_vad_pcm);
 #else
             __vad_process_frame(s_vad_pcm, (uint32_t)frame_bytes);
@@ -388,7 +388,7 @@ OPERATE_RET tkl_vad_feed(uint8_t *data, uint32_t len)
     if (__vad_lock() != OPRT_OK) return OPRT_RESOURCE_NOT_READY;
     if (!s_vad.initialized || !s_vad.started) { __vad_unlock(); return OPRT_RESOURCE_NOT_READY; }
 
-#if defined(ENABLE_AUDIO) && (ENABLE_AUDIO == 1)
+#if defined(ENABLE_TAL_AUDIO) && (ENABLE_TAL_AUDIO == 1)
     /* The capture path feeds the TAL engine on every chip, so an application
      * that also pushes its own frames (the audio_vad example) would advance
      * the 20 ms state twice per frame. Yield once capture has been seen; the
@@ -427,7 +427,7 @@ OPERATE_RET tkl_vad_start(void)
     s_vad.noise_frames = 0;
     s_vad.status = TKL_VAD_STATUS_NONE;
     s_vad_pcm_len = 0;
-#if defined(ENABLE_AUDIO) && (ENABLE_AUDIO == 1)
+#if defined(ENABLE_TAL_AUDIO) && (ENABLE_TAL_AUDIO == 1)
     if (s_rnn_vad != NULL) {
         rnn_vad_start(s_rnn_vad);
         s_rnn_vad_frames = 0;
@@ -447,13 +447,13 @@ OPERATE_RET tkl_vad_stop(void)
     s_vad.noise_frames = 0;
     s_vad.status = TKL_VAD_STATUS_NONE;
     s_vad_pcm_len = 0;
-#if defined(ENABLE_AUDIO) && (ENABLE_AUDIO == 1)
+#if defined(ENABLE_TAL_AUDIO) && (ENABLE_TAL_AUDIO == 1)
     s_vad_ring_read = 0;
     s_vad_ring_write = 0;
 #endif
     __vad_unlock();
 
-#if defined(ENABLE_AUDIO) && (ENABLE_AUDIO == 1)
+#if defined(ENABLE_TAL_AUDIO) && (ENABLE_TAL_AUDIO == 1)
     /* The task may be inside the engine; let it leave before resetting the
      * model state. Worst case is one 20 ms frame, but a starved task means
      * skipping the reset is safer than racing nnom_vad_run(): the next
@@ -473,7 +473,7 @@ OPERATE_RET tkl_vad_stop(void)
 
 OPERATE_RET tkl_vad_deinit(void)
 {
-#if defined(ENABLE_AUDIO) && (ENABLE_AUDIO == 1)
+#if defined(ENABLE_TAL_AUDIO) && (ENABLE_TAL_AUDIO == 1)
     if (s_vad_thread != NULL) {
         s_vad_task_exit = 1;
         if (s_vad_sem != NULL) {

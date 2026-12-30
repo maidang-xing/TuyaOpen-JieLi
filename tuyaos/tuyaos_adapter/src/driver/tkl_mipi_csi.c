@@ -48,6 +48,7 @@ typedef struct {
 
 static TKL_MUTEX_HANDLE        s_csi_lock;
 static bool                    s_initialized;
+static bool                    s_stopping;
 static volatile bool           s_streaming;
 static volatile bool           s_ch_cancelled[TUYA_CAMERA_FRAME_CHANNEL_MAX];
 static bool                    s_ch1_enabled;
@@ -68,6 +69,13 @@ static uint32_t          s_stream_gen;
 static TKL_THREAD_HANDLE s_push_thread;
 static TKL_SEM_HANDLE    s_push_exit_sem;
 static volatile bool     s_push_running;
+
+static void _csi_reset_cancellations(void)
+{
+    for (unsigned int i = 0; i < TUYA_CAMERA_FRAME_CHANNEL_MAX; ++i) {
+        s_ch_cancelled[i] = false;
+    }
+}
 
 static void _csi_emit_event(TUYA_CAMERA_EVENT_E ev)
 {
@@ -428,7 +436,8 @@ OPERATE_RET tkl_mipi_csi_init(const TUYA_MIPI_CSI_BASE_CFG_T *cfg)
 
     _csi_ensure_lock();
     if (s_initialized) {
-        tkl_mipi_csi_deinit();
+        OPERATE_RET rt = tkl_mipi_csi_deinit();
+        if (rt != OPRT_OK) return rt;
     }
 
     tkl_mutex_lock(s_csi_lock);
@@ -441,7 +450,7 @@ OPERATE_RET tkl_mipi_csi_init(const TUYA_MIPI_CSI_BASE_CFG_T *cfg)
     s_jpeg_frame_div = 0;
     s_event_cb       = cfg->event_cb;
     s_event_arg      = cfg->event_arg;
-    memset(s_ch_cancelled, 0, sizeof(s_ch_cancelled));
+    _csi_reset_cancellations();
     s_initialized = true;
     tkl_mutex_unlock(s_csi_lock);
 
@@ -457,6 +466,10 @@ OPERATE_RET tkl_mipi_csi_start(void)
 
     _csi_ensure_lock();
     tkl_mutex_lock(s_csi_lock);
+    if (!s_initialized || s_stopping || (!s_streaming && s_push_thread != NULL)) {
+        tkl_mutex_unlock(s_csi_lock);
+        return OPRT_RESOURCE_NOT_READY;
+    }
     if (s_streaming) {
         tkl_mutex_unlock(s_csi_lock);
         return OPRT_OK;
@@ -467,6 +480,9 @@ OPERATE_RET tkl_mipi_csi_start(void)
             s_jpeg_codec_inited = true;
         } else {
             printf("[tkl_mipi_csi] jpeg_codec_init failed\n");
+            tkl_mutex_unlock(s_csi_lock);
+            _csi_emit_event(TUYA_CAMERA_EVENT_ERR_START);
+            return OPRT_COM_ERROR;
         }
     }
 
@@ -552,17 +568,18 @@ OPERATE_RET tkl_mipi_csi_start(void)
     s_fb_dev    = fb_fd;
     s_stream_gen++;
     s_streaming = true;
-    tkl_mutex_unlock(s_csi_lock);
 
     if (s_ch3_enabled || (s_ch1_enabled && s_ch1_cfg.cb != NULL)) {
-        if (s_push_exit_sem == NULL) {
-            (void)tkl_semaphore_create_init(&s_push_exit_sem, 0, 1);
+        if (s_push_exit_sem == NULL && tkl_semaphore_create_init(&s_push_exit_sem, 0, 1) != OPRT_OK) {
+            _csi_stop_hardware_locked();
+            tkl_mutex_unlock(s_csi_lock);
+            _csi_emit_event(TUYA_CAMERA_EVENT_ERR_START);
+            return OPRT_COM_ERROR;
         }
         s_push_running = true;
         if (tkl_thread_create(&s_push_thread, "tkl_csi_push", 4096, TKL_THREAD_PRI_ABOVE_NORMAL, _csi_push_task,
                               NULL) != OPRT_OK) {
             s_push_running = false;
-            tkl_mutex_lock(s_csi_lock);
             _csi_stop_hardware_locked();
             tkl_mutex_unlock(s_csi_lock);
             _csi_emit_event(TUYA_CAMERA_EVENT_ERR_START);
@@ -570,6 +587,7 @@ OPERATE_RET tkl_mipi_csi_start(void)
         }
     }
 
+    tkl_mutex_unlock(s_csi_lock);
     _csi_emit_event(TUYA_CAMERA_EVENT_START);
     return OPRT_OK;
 }
@@ -584,6 +602,11 @@ OPERATE_RET tkl_mipi_csi_stop(void)
      * instead of waiting out the full pull timeout before joining the push task. */
     _csi_ensure_lock();
     tkl_mutex_lock(s_csi_lock);
+    if (s_stopping) {
+        tkl_mutex_unlock(s_csi_lock);
+        return OPRT_RESOURCE_NOT_READY;
+    }
+    s_stopping = true;
     s_streaming    = false;
     s_push_running = false;
     s_stream_gen++;
@@ -598,6 +621,9 @@ OPERATE_RET tkl_mipi_csi_stop(void)
              * a quiescence we do not have. */
             OPERATE_RET join_rt = tkl_semaphore_wait(s_push_exit_sem, 2000U);
             if (join_rt != OPRT_OK) {
+                tkl_mutex_lock(s_csi_lock);
+                s_stopping = false;
+                tkl_mutex_unlock(s_csi_lock);
                 return join_rt;
             }
         }
@@ -609,6 +635,7 @@ OPERATE_RET tkl_mipi_csi_stop(void)
     if (s_video_dev != NULL || s_fb_dev != NULL) {
         _csi_stop_hardware_locked();
     }
+    s_stopping = false;
     tkl_mutex_unlock(s_csi_lock);
 
     _csi_emit_event(TUYA_CAMERA_EVENT_STOP);
@@ -621,9 +648,14 @@ OPERATE_RET tkl_mipi_csi_deinit(void)
         return OPRT_OK;
     }
 
-    (void)tkl_mipi_csi_stop();
+    OPERATE_RET rt = tkl_mipi_csi_stop();
+    if (rt != OPRT_OK) return rt;
 
     tkl_mutex_lock(s_csi_lock);
+    if (s_streaming || s_stopping || s_push_thread != NULL) {
+        tkl_mutex_unlock(s_csi_lock);
+        return OPRT_RESOURCE_NOT_READY;
+    }
     s_initialized    = false;
     s_ch1_enabled    = false;
     s_ch3_enabled    = false;
@@ -632,7 +664,7 @@ OPERATE_RET tkl_mipi_csi_deinit(void)
     memset(&s_ch1_cfg, 0, sizeof(s_ch1_cfg));
     memset(&s_ch3_cfg, 0, sizeof(s_ch3_cfg));
     memset(&s_sensor_cfg, 0, sizeof(s_sensor_cfg));
-    memset(s_ch_cancelled, 0, sizeof(s_ch_cancelled));
+    _csi_reset_cancellations();
     tkl_mutex_unlock(s_csi_lock);
 
     _csi_emit_event(TUYA_CAMERA_EVENT_DEINIT);

@@ -376,22 +376,6 @@ class JLFlasher:
                 pass
         logger.info("Device reset triggered.")
 
-    def _locate_loader(self, loader_name: str) -> Optional[Path]:
-        """Locate RAM loader binary."""
-        here = Path(__file__).resolve().parent / "loaders" / loader_name
-        if here.is_file():
-            return here
-
-        sdk_dirs = [
-            Path(__file__).resolve().parents[1] / "chip" / "wl82" / "AC79_AIoT_SDK" / "cpu" / "wl82" / "tools" / loader_name,
-            Path(__file__).resolve().parents[1] / "chip" / "wl83" / "AC792_SDK" / "sdk" / "cpu" / "wl83" / "tools" / loader_name,
-            Path(__file__).resolve().parents[1] / "chip" / "wl82" / "AC79_AIoT_SDK" / "cpu" / "wl82" / "tools" / "loader_tools" / loader_name,
-        ]
-        for candidate in sdk_dirs:
-            if candidate.is_file():
-                return candidate
-        return None
-
     def stage_ram_loader(self, chip_name: str = "wl82", boot_addr: int = 0) -> None:
         """Upload and execute RAM loader in chip memory."""
         chip = chip_name.lower()
@@ -405,8 +389,8 @@ class JLFlasher:
             mengli = True
 
         target_addr = boot_addr if boot_addr > 0 else default_addr
-        loader_path = self._locate_loader(loader_name)
-        if not loader_path or not loader_path.is_file():
+        loader_path = Path(__file__).resolve().parent / "loaders" / loader_name
+        if not loader_path.is_file():
             raise FlasherError(f"Cannot find RAM loader binary: {loader_name}")
 
         loader_bytes = loader_path.read_bytes()

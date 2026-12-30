@@ -1,3 +1,4 @@
+#include "jieli/jieli_gpio_map.h"
 #include "tkl_8080.h"
 #include "tkl_gpio.h"
 #include "tuya_error_code.h"
@@ -7,7 +8,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#if defined(JIELI_SELECTED_CHIP_WL82) && defined(JIELI_AC79_DEVKIT_BOARD)
+#if defined(JIELI_SELECTED_CHIP_WL82)
 #include "device/device.h"
 #include "asm/emi.h"
 
@@ -32,9 +33,14 @@ REGISTER_DEVICES(tuya_8080_emi_table) = {
 
 #define JIELI_8080_WRITE_CHUNK 16384u
 
-/* The only currently integrated panel is the AC79 DevKit ILI9488 profile. */
-#define JIELI_8080_DC_PIN  TUYA_GPIO_NUM_41 /* PC9 / RS */
-#define JIELI_8080_RST_PIN TUYA_GPIO_NUM_16 /* PB0 */
+JIELI_CHECK_PIN(JIELI_BOARD_LCD_DC_PIN);
+JIELI_CHECK_PIN(JIELI_BOARD_LCD_RST_PIN);
+JIELI_CHECK_PIN(JIELI_BOARD_LCD_TE_PIN);
+_Static_assert(JIELI_BOARD_LCD_TE_PIN != JIELI_BOARD_LCD_DC_PIN &&
+               JIELI_BOARD_LCD_TE_PIN != JIELI_BOARD_LCD_RST_PIN, "8080 TE must be distinct from DC and reset");
+_Static_assert(JIELI_BOARD_LCD_DC_PIN != JIELI_BOARD_LCD_RST_PIN, "8080 DC and reset must be distinct");
+#define JIELI_8080_DC_PIN  ((TUYA_GPIO_NUM_E)JIELI_BOARD_LCD_DC_PIN)
+#define JIELI_8080_RST_PIN ((TUYA_GPIO_NUM_E)JIELI_BOARD_LCD_RST_PIN)
 
 typedef struct {
     TUYA_8080_BASE_CFG_T cfg;

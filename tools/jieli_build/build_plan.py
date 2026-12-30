@@ -1,12 +1,8 @@
 """Resolve one Jieli build into the machine-readable build plan.
 
 The plan records every decision the build makes about *where* things are: the
-SDK checkout and its source root, the toolchain, the component providers, and
-the evaluated config that selected them. It exists because that resolution
-used to be written three times -- toolchain_file.cmake, platform_config.cmake
-and build_example.py -- in two languages, with two different meanings for the
-same JIELI_SDK_ROOT name. The plan names the two roots separately so the
-confusion cannot survive a consumer.
+SDK checkout, its source directory, the toolchain and the component providers.
+CMake and this plan use the same chip profile for SDK discovery.
 
 Two different contracts meet here, and they are deliberately not the same:
 
@@ -28,6 +24,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -82,35 +79,31 @@ VENDOR_LWIP_PROVIDER = "jieli_vendor_lwip_2_2"
 VENDOR_LWIP_RELATIVE = Path("include_lib/net/lwip_2_2_0")
 
 
-def parse_config(path: Path) -> dict[str, str]:
-    """Read a Kconfig-evaluated using.config into a flat mapping.
-
-    Commented-out symbols ("# CONFIG_X is not set") are dropped rather than
-    recorded as false: a missing key already means "not set", which is exactly
-    what the generated comment says.
-    """
-    values: dict[str, str] = {}
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
+def parse_values(text: str) -> dict[str, str]:
+    """Parse TuyaOpen assignment files, retaining explicit Kconfig off states."""
+    values = {}
+    for raw_line in text.splitlines():
         line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, value = line.split("=", 1)
-        values[key.strip()] = value.strip().strip('"')
+        if line.startswith("# CONFIG_") and line.endswith(" is not set"):
+            values[line[2:-len(" is not set")]] = "n"
+        elif line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            values[key.strip()] = value.strip().strip('"')
     return values
 
 
-def config_digest(path: Path) -> str:
-    """Digest the evaluated config so a plan can be tied to one configuration.
+def parse_config(path: Path) -> dict[str, str]:
+    return parse_values(path.read_text(encoding="utf-8"))
 
-    Only the config content is covered -- not the plan itself and not any build
-    artifact -- so the digest can be recomputed from the input alone without
-    the digest feeding back into what it summarises. Line endings are
-    normalised first so the same config digests the same on a Windows and on a
-    Linux checkout.
-    """
+
+def read_evaluated_config(path: Path) -> tuple[dict[str, str], str]:
+    """Use one newline-normalized snapshot for both decisions and freshness."""
     text = path.read_text(encoding="utf-8")
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    return "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return parse_values(text), "sha256:" + hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def config_digest(path: Path) -> str:
+    return read_evaluated_config(path)[1]
 
 
 def canonical_path(path: os.PathLike | str) -> str:
@@ -127,28 +120,14 @@ def resolve_board(params: Mapping[str, str]) -> str:
     board = params.get("CONFIG_BOARD_CHOICE", "").strip()
     if not board:
         raise BuildError("CONFIG_BOARD_CHOICE is missing from the evaluated config")
+    if not re.fullmatch(r"[A-Za-z0-9_]+", board):
+        raise BuildError(f"Invalid Jieli board directory name: {board!r}")
     flag = BOARD_CHOICE_PREFIX + board.upper()
     if params.get(flag) not in TRUTHY_VALUES:
         raise BuildError(
             f"CONFIG_BOARD_CHOICE={board} is not confirmed by {flag}=y"
         )
     return board
-
-
-def resolve_uart(params: Mapping[str, str], chip) -> dict[str, int]:
-    """Return the log UART the staging hooks program into the vendor board file.
-
-    The defaults mirror build_example.py: wl82 logs on SDK UART1 (the AC79
-    DevKitBoard wiring), the AC792 profile on UART0.
-    """
-    default_port = "1" if chip.name == "wl82" else "0"
-    try:
-        return {
-            "log_port": int(params.get("CONFIG_JIELI_UART_LOG_PORT", default_port)),
-            "log_baudrate": int(params.get("CONFIG_JIELI_UART_LOG_BAUDRATE", "115200")),
-        }
-    except ValueError as exc:
-        raise BuildError(f"Jieli log UART settings are not integers: {exc}") from exc
 
 
 def resolve_tools(tool_dir: Path, module_root: Path = PLATFORM_ROOT) -> dict[str, str]:
@@ -212,22 +191,6 @@ def resolve_providers(
     return providers
 
 
-def chip_probe_path(chip, sdk_source_root: Path) -> Path:
-    """Rebase a chip profile's probe from the SDK checkout onto the source root.
-
-    The profile states the probe relative to the checkout it discovers, and the
-    two roots differ wherever sdk_source_relative is not "." (wl83 keeps the
-    source tree one level down in an AC792_SDK checkout).
-    """
-    relative = chip.probe
-    if chip.sdk_source_relative != Path("."):
-        try:
-            relative = chip.probe.relative_to(chip.sdk_source_relative)
-        except ValueError:
-            relative = chip.probe
-    return sdk_source_root / relative
-
-
 def build_plan(
     config_path: Path,
     open_root: Path,
@@ -245,7 +208,7 @@ def build_plan(
     """
     env = os.environ if environ is None else environ
     config_path = Path(config_path)
-    params = parse_config(config_path)
+    params, digest = read_evaluated_config(config_path)
 
     chip_choice = params.get("CONFIG_CHIP_CHOICE", "").strip()
     if not chip_choice:
@@ -268,7 +231,7 @@ def build_plan(
         "sdk_checkout_root": canonical_path(sdk_checkout_root),
         "sdk_source_root": canonical_path(sdk_source_root),
         "toolchain_root": canonical_path(tool_dir),
-        "config_digest": config_digest(config_path),
+        "config_digest": digest,
         "tools": resolve_tools(tool_dir, module_root),
         "paths": {
             "open_root": canonical_path(open_root),
@@ -277,7 +240,6 @@ def build_plan(
             "config": canonical_path(config_path),
         },
         "providers": resolve_providers(open_root, sdk_source_root, params),
-        "uart": resolve_uart(params, chip),
     }
     validate_plan(plan)
     return plan
@@ -330,19 +292,12 @@ def validate_plan(plan: Mapping[str, Any]) -> None:
         )
 
     sdk_source_root = Path(_require(plan, "sdk_source_root"))
-    probe = chip_probe_path(chip, sdk_source_root)
-    if not probe.is_file():
-        raise BuildError(
-            f"Jieli SDK profile does not match chip '{chip.name}': {probe} is missing"
-        )
     sdk_checkout_root = Path(_require(plan, "sdk_checkout_root"))
-    if sdk_source_root != sdk_checkout_root and not sdk_source_root.is_relative_to(
-        sdk_checkout_root
-    ):
-        raise BuildError(
-            f"build plan sdk_source_root {sdk_source_root} is not inside its "
-            f"sdk_checkout_root {sdk_checkout_root}"
-        )
+    if sdk_source_root != sdk_checkout_root / chip.sdk_source_relative:
+        raise BuildError(f"Unexpected {chip.name} SDK source directory: {sdk_source_root}")
+    probe = sdk_source_root / chip.board_build_relative / "Makefile"
+    if not probe.is_file():
+        raise BuildError(f"Missing {chip.name} SDK Makefile: {probe}")
 
     tools = plan.get("tools") or {}
     for name in PLAN_TOOLS:

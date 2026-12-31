@@ -184,7 +184,7 @@ DISPLAY = Feature(
         "apps/common/dma2d_gpu/dma2d_common_api.c",
         "apps/common/dma2d_gpu/gpu_common_api.c",
         "apps/common/lcd/lcd_driver/lcd_driver.c",
-        "apps/common/lcd/lcd_driver/lcd_scenes.c",
+        # tkl_mipi_dsi owns panel color settings and the ISP scene hook.
         "apps/common/lcd/lcd_driver/lcd_tools.c",
         "apps/common/lcd/lcd_driver/fb_component/fb_combine.c",
         "apps/common/lcd/lcd_driver/fb_component/fb_lcd.c",
@@ -215,7 +215,7 @@ DISPLAY = Feature(
         "include_lib/driver/device/video/pipeline/core",
     ),
     removal_note=(
-        "Removing the display drops the twelve LCD/ISP/DMA2D sources, their "
+        "Removing the display drops the LCD/ISP/DMA2D sources, their "
         "include paths and video.a. video.a is not optional: it carries the "
         "prebuilt DSI/DPI/DMM/DMA2D implementations (dsi_dev_init, dpi_open, "
         "dmm_config, dma2d_init) that lcd_driver.c resolves into, and it has no "
@@ -227,7 +227,7 @@ DISPLAY = Feature(
 
 CAMERA = Feature(
     name="camera",
-    # Two board symbols select this feature; enabled_features() reads them.
+    # Selected by the evaluated board camera path.
     kconfig=None,
     defines=(),
     # The sensor drivers register themselves into the vendor .camera_dev /
@@ -526,7 +526,7 @@ def _owned_library_entries() -> tuple[tuple[str, Optional[str]], ...]:
 TRUTHY = ("y", "true", "True")
 
 
-def enabled_features(params: Mapping[str, str], *, has_display: bool) -> tuple[str, ...]:
+def enabled_features(params: Mapping[str, str], *, has_display: bool, has_camera: bool) -> tuple[str, ...]:
     """The features the evaluated config turns on, in the map's own order.
 
     A feature with no switch of its own is always part of the build. The rest
@@ -539,8 +539,7 @@ def enabled_features(params: Mapping[str, str], *, has_display: bool) -> tuple[s
     there. CONFIG_ENABLE_DISPLAY is the application asking for the display
     stack, which is a different question.
 
-    An absent symbol means the switch is off, which is how Kconfig writes a
-    bool left at n.
+    Only an explicit true value enables a positive gate.
     """
     enabled: list[str] = []
     for name, feature in FEATURES.items():
@@ -549,13 +548,7 @@ def enabled_features(params: Mapping[str, str], *, has_display: bool) -> tuple[s
                 enabled.append(name)
             continue
         if name == "camera":
-            # The board's camera module is a Kconfig choice, so either symbol
-            # being set to y is what enables the feature. Neither set means
-            # no camera is built, which is the default.
-            if (params.get("CONFIG_JIELI_BOARD_CAMERA_GC2145", "").strip() in TRUTHY or
-                    params.get("CONFIG_JIELI_BOARD_CAMERA_GC0310", "").strip() in TRUTHY or
-                    params.get("CONFIG_ENABLE_BOARD_CAMERA_CSI2", "").strip() in TRUTHY or
-                    params.get("CONFIG_ENABLE_BOARD_CAMERA_DVP0", "").strip() in TRUTHY):
+            if has_camera:
                 enabled.append(name)
             continue
         if feature.kconfig is None:

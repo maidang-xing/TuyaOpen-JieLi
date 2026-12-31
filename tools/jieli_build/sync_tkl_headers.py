@@ -30,13 +30,15 @@ PORTED_HEADERS = (
     "mcu8080/tkl_8080.h",
     "media/tkl_audio.h",
     "media/tkl_media.h",
-    "mipi/tkl_mipi_csi.h",
+    # CSI has a platform-specific board_cfg member. Never replace it with
+    # the generic porting template, which has a different structure layout.
     "mipi/tkl_mipi_dsi.h",
     "pinmux/tkl_pinmux.h",
     "pwm/tkl_pwm.h",
     "spi/tkl_spi.h",
     "system/tkl_fs.h",
     "timer/tkl_timer.h",
+    "watchdog/tkl_watchdog.h",
     "vad/tkl_vad.h",
     "security/tkl_hash.h",
     "security/tkl_symmetry.h",
@@ -61,6 +63,8 @@ def _reference_path(open_root: Path, relative: str) -> Path:
 
 
 def _local_path(platform_root: Path, relative: str) -> Path:
+    if relative == "watchdog/tkl_watchdog.h":
+        relative = "tkl_watchdog.h"
     return platform_root / PLATFORM_INCLUDE / relative
 
 

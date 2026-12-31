@@ -26,8 +26,22 @@
 #include "asm/dsi_api.h"
 #include "asm/dsi_packet.h"
 #include "lcd_common.h"
+#include "jieli_media.h"
+
+_Static_assert(JIELI_DSI_CLK >= 0 && JIELI_DSI_CLK <= 4 && JIELI_DSI_D0 >= 0 && JIELI_DSI_D0 <= 4 &&
+                   JIELI_DSI_D1 >= 0 && JIELI_DSI_D1 <= 4 && JIELI_DSI_CLK != JIELI_DSI_D0 &&
+                   JIELI_DSI_CLK != JIELI_DSI_D1 && JIELI_DSI_D0 != JIELI_DSI_D1,
+               "Invalid board DSI lane map");
 
 extern void dsi_port_set_isr_en(u8 en);
+
+/* The vendor ISP calls this hook on exposure scene changes. Keep the
+ * panel's DCS color settings independent of camera exposure. TuyaOpen
+ * does not package the vendor LCD scene calibration files. */
+void lcd_scenes_switch(int model)
+{
+    (void)model;
+}
 
 static bool                       s_initialized;
 static bool                       s_started;
@@ -68,13 +82,6 @@ static uint32_t _tkl_mipi_calc_h_ticks(uint32_t pixels, uint32_t bpp, int subtra
  * 394.7 Mbps/lane payload with a 414 MHz PLL (~+4.9%); 5% covers it. */
 #define TKL_MIPI_DSI_OVERHEAD_PCT 105U
 
-/* The board may pin the derived figure explicitly (0 = derive from PCLK).
- * tuya_kconfig.h emits Kconfig symbols without the CONFIG_ prefix, so accept
- * either spelling. */
-#if !defined(CONFIG_JIELI_MIPI_DSI_PLL4_MHZ_OVERRIDE) && defined(JIELI_MIPI_DSI_PLL4_MHZ_OVERRIDE)
-#define CONFIG_JIELI_MIPI_DSI_PLL4_MHZ_OVERRIDE JIELI_MIPI_DSI_PLL4_MHZ_OVERRIDE
-#endif
-
 /**
  * @brief Derive the WL83 PLL4 / DSI link clock from the panel's PCLK.
  *
@@ -93,10 +100,10 @@ static OPERATE_RET _tkl_mipi_dsi_link_clock(uint32_t pclk_hz, uint8_t n_lanes, u
         return OPRT_INVALID_PARM;
     }
 
-#if defined(CONFIG_JIELI_MIPI_DSI_PLL4_MHZ_OVERRIDE) && (CONFIG_JIELI_MIPI_DSI_PLL4_MHZ_OVERRIDE > 0)
+#if defined(JIELI_MIPI_DSI_PLL4_MHZ_OVERRIDE) && (JIELI_MIPI_DSI_PLL4_MHZ_OVERRIDE > 0)
     (void)pclk_hz;
 
-    mhz = (uint32_t)(CONFIG_JIELI_MIPI_DSI_PLL4_MHZ_OVERRIDE);
+    mhz = (uint32_t)(JIELI_MIPI_DSI_PLL4_MHZ_OVERRIDE);
 #else
     uint64_t lane_bps;
     uint64_t link_bps;
@@ -203,12 +210,18 @@ OPERATE_RET tkl_mipi_dsi_init(const TUYA_MIPI_BASE_CFG_T *base_cfg)
     s_mipi_dev.info.in_bt601               = false;
     s_mipi_dev.info.out_bt601              = false;
 
-    /* AC792N_Develop_Board physical MIPI lane routing: x2=CLK, x4=D0, x3=D1 */
-    s_mipi_dev.lane_mapping.x0_lane = MIPI_LANE_DIS;
-    s_mipi_dev.lane_mapping.x1_lane = MIPI_LANE_DIS;
-    s_mipi_dev.lane_mapping.x2_lane = MIPI_LANE_EN | MIPI_LANE_CLK;
-    s_mipi_dev.lane_mapping.x3_lane = (base_cfg->n_lanes >= 2U) ? (MIPI_LANE_EN | MIPI_LANE_D1) : MIPI_LANE_DIS;
-    s_mipi_dev.lane_mapping.x4_lane = MIPI_LANE_EN | MIPI_LANE_D0;
+    const unsigned int disabled = MIPI_LANE_DIS;
+    unsigned int       lanes[5] = {disabled, disabled, disabled, disabled, disabled};
+    lanes[JIELI_DSI_CLK]        = MIPI_LANE_EN | MIPI_LANE_CLK;
+    lanes[JIELI_DSI_D0]         = MIPI_LANE_EN | MIPI_LANE_D0;
+    if (base_cfg->n_lanes == 2U) {
+        lanes[JIELI_DSI_D1] = MIPI_LANE_EN | MIPI_LANE_D1;
+    }
+    s_mipi_dev.lane_mapping.x0_lane = lanes[0];
+    s_mipi_dev.lane_mapping.x1_lane = lanes[1];
+    s_mipi_dev.lane_mapping.x2_lane = lanes[2];
+    s_mipi_dev.lane_mapping.x3_lane = lanes[3];
+    s_mipi_dev.lane_mapping.x4_lane = lanes[4];
 
     s_mipi_dev.video_timing.video_mode = VIDEO_STREAM_VIDEO;
     s_mipi_dev.video_timing.sync_mode  = SYNC_PULSE_MODE;

@@ -1,80 +1,68 @@
-"""Keep every staged write inside the staging tree.
-
-``create_staging_tree()`` copies the subtrees the build rewrites and links the
-rest to the pristine SDK (``include_lib``, ``lib``, ``tools``,
-``cpu/<chip>/liba`` and most of ``apps/common``). A staging path looks the same
-either way, so a hook that opens one for writing edits
-``chip/<chip>/<sdk>/...`` in place - a probe once landed in the vendor's
-``lcd_driver.c`` that way, and only ``git status`` showed it.
-
-``materialize()`` replaces the highest link on the path with a real copy before
-the write; every staged write goes through ``write_staged_text()``.
-"""
-
-from __future__ import annotations
+"""Only writable, project-local paths may receive generated SDK files."""
 
 import os
 import shutil
+import tempfile
+import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional
+
+from .errors import BuildError
+
+STAGING_STATE_VERSION = 3
 
 
-def _is_link(path: Path) -> bool:
-    try:
-        if path.is_symlink():
-            return True
-    except OSError:
-        return False
-    isjunction = getattr(os.path, "isjunction", None)
-    if isjunction is not None:
-        return bool(isjunction(path))
-    return path.is_dir() and Path(os.path.realpath(path)) != Path(os.path.abspath(path))
-
-
-def _linked_ancestor(path: Path) -> Optional[Path]:
-    """The highest link between `path` and the filesystem root, if any.
-
-    The highest one matters: replacing a nested link leaves the outer link in
-    place, and the write would still end up in the vendor tree.
-    """
-    linked = None
-    for candidate in (path, *path.parents):
-        if _is_link(candidate):
-            linked = candidate
-    return linked
-
-
-def _unlink(link: Path) -> None:
-    if link.is_symlink():
-        link.unlink()
-    else:
-        os.rmdir(link)
-
-
-def materialize(path: Path) -> None:
-    """Replace a link on `path` with a real copy so writes stay in staging."""
-    linked = _linked_ancestor(path)
-    if linked is None:
-        return
-    target = Path(os.path.realpath(linked))
-    if target.is_dir():
-        copy = linked.with_name(linked.name + ".materialized")
-        if copy.exists():
-            shutil.rmtree(copy)
-        shutil.copytree(target, copy, ignore_dangling_symlinks=True)
-        _unlink(linked)
-        copy.rename(linked)
-        return
-    content = target.read_bytes()
-    _unlink(linked)
-    linked.write_bytes(content)
+def require_local(path: Path) -> None:
+    """Do not follow symlinks or Windows junctions when writing or cleaning."""
+    absolute = path.absolute()
+    if absolute.resolve() != absolute:
+        raise BuildError(f"Refusing to write through a staging link: {path}")
 
 
 def write_staged_text(path: Path, content: str) -> None:
-    materialize(path)
+    require_local(path)
     path.write_text(content, encoding="utf-8")
 
 
 def write_staged_bytes(path: Path, content: bytes) -> None:
-    materialize(path)
+    require_local(path)
     path.write_bytes(content)
+
+
+def _rename_tree(source: Path, target: Path) -> None:
+    """Allow short-lived Windows file handles to close after linking."""
+    for delay in (0.05, 0.1, 0.2, 0.4, 0.8, None):
+        try:
+            source.rename(target)
+            return
+        except OSError as exc:
+            if delay is None or getattr(exc, "winerror", None) not in (5, 32, 33):
+                raise
+            time.sleep(delay)
+            require_local(source)
+            require_local(target)
+
+
+@contextmanager
+def staging_candidate(destination: Path):
+    """Publish only after staging, Make and postbuild succeed on the new tree."""
+    require_local(destination)
+    parent = destination.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    candidate = Path(tempfile.mkdtemp(dir=parent, prefix=".jl-"))
+    previous = candidate.with_suffix(".previous")
+    try:
+        yield candidate
+        if destination.exists():
+            _rename_tree(destination, previous)
+        try:
+            _rename_tree(candidate, destination)
+        except OSError:
+            if previous.exists():
+                _rename_tree(previous, destination)
+            raise
+        if previous.exists():
+            shutil.rmtree(previous)
+    finally:
+        if candidate.exists():
+            shutil.rmtree(candidate)

@@ -1,38 +1,6 @@
 message(STATUS "[JIELI] platform selected for ${CONFIG_BOARD_CHOICE} (${CONFIG_CHIP_CHOICE})")
 
-if(CONFIG_CHIP_CHOICE STREQUAL "wl82")
-    set(JIELI_CPU wl82)
-    set(JIELI_SELECTED_CHIP_DEFINE JIELI_SELECTED_CHIP_WL82)
-    set(JIELI_SDK_PROBE "apps/demo/demo_hello/board/wl82/Makefile")
-elseif(CONFIG_CHIP_CHOICE STREQUAL "wl83")
-    set(JIELI_CPU wl83)
-    set(JIELI_SELECTED_CHIP_DEFINE JIELI_SELECTED_CHIP_WL83)
-    set(JIELI_SDK_PROBE "apps/demo/demo_hello/board/wl83/Makefile")
-else()
-    message(FATAL_ERROR "JIELI requires CONFIG_CHIP_CHOICE to be wl82 or wl83")
-endif()
-
-if(DEFINED ENV{JIELI_SDK_ROOT})
-    set(JIELI_SDK_ROOT "$ENV{JIELI_SDK_ROOT}")
-elseif(CONFIG_CHIP_CHOICE STREQUAL "wl83" AND EXISTS "${PLATFORM_PATH}/chip/wl83/AC792_SDK/sdk/Makefile")
-    set(JIELI_SDK_ROOT "${PLATFORM_PATH}/chip/wl83/AC792_SDK/sdk")
-elseif(CONFIG_CHIP_CHOICE STREQUAL "wl82" AND EXISTS "${PLATFORM_PATH}/chip/wl82/AC79_AIoT_SDK")
-    set(JIELI_SDK_ROOT "${PLATFORM_PATH}/chip/wl82/AC79_AIoT_SDK")
-elseif(CONFIG_CHIP_CHOICE STREQUAL "wl82" AND EXISTS "${PLATFORM_PATH}/AC79_AIoT_SDK")
-    set(JIELI_SDK_ROOT "${PLATFORM_PATH}/AC79_AIoT_SDK")
-else()
-    if(CONFIG_CHIP_CHOICE STREQUAL "wl82")
-        set(JIELI_SDK_ROOT "${PLATFORM_PATH}/../../../AC79_AIoT_SDK")
-    else()
-        message(FATAL_ERROR "WL83 SDK not found under ${PLATFORM_PATH}")
-    endif()
-endif()
-if(NOT EXISTS "${JIELI_SDK_ROOT}/${JIELI_SDK_PROBE}")
-    message(FATAL_ERROR
-        "Jieli SDK profile does not match CONFIG_CHIP_CHOICE=${CONFIG_CHIP_CHOICE}: ${JIELI_SDK_ROOT}")
-endif()
-file(TO_CMAKE_PATH "${JIELI_SDK_ROOT}" JIELI_SDK_ROOT)
-set(JIELI_SDK_ROOT "${JIELI_SDK_ROOT}" CACHE PATH "JieLi SDK root" FORCE)
+include("${CMAKE_CURRENT_LIST_DIR}/sdk_root.cmake")
 
 # The legacy Jieli toolchain's lto-ar must create the archive index. A host
 # ranlib cannot index pi32v2 bitcode archives used by the full TuyaOpen image.
@@ -90,23 +58,23 @@ list(APPEND PLATFORM_PUBINC
 )
 
 list(APPEND PLATFORM_PUBINC
-    "${JIELI_SDK_ROOT}/include_lib/driver/device"
-    "${JIELI_SDK_ROOT}/include_lib/driver/cpu/${JIELI_CPU}"
-    "${JIELI_SDK_ROOT}/include_lib/net/lwip_2_2_0"
-    "${JIELI_SDK_ROOT}/include_lib/net/lwip_2_2_0/lwip/src/include"
-    "${JIELI_SDK_ROOT}/include_lib/net/lwip_2_2_0/lwip/src/include/compat"
-    "${JIELI_SDK_ROOT}/include_lib/net/lwip_2_2_0/lwip/port"
-    "${JIELI_SDK_ROOT}/include_lib"
-    "${JIELI_SDK_ROOT}/include_lib/btstack"
-    "${JIELI_SDK_ROOT}/include_lib/btstack/le"
-    "${JIELI_SDK_ROOT}/include_lib/btctrler"
-    "${JIELI_SDK_ROOT}/include_lib/btctrler/port/${JIELI_CPU}"
-    "${JIELI_SDK_ROOT}/include_lib/net"
-    "${JIELI_SDK_ROOT}/include_lib/system"
-    "${JIELI_SDK_ROOT}/include_lib/system/generic"
-    "${JIELI_SDK_ROOT}/include_lib/utils"
-    "${JIELI_SDK_ROOT}/include_lib/utils/syscfg"
-    "${JIELI_SDK_ROOT}/include_lib/utils/event"
+    "${JIELI_SDK_SOURCE_ROOT}/include_lib/driver/device"
+    "${JIELI_SDK_SOURCE_ROOT}/include_lib/driver/cpu/${JIELI_CPU}"
+    "${JIELI_SDK_SOURCE_ROOT}/include_lib/net/lwip_2_2_0"
+    "${JIELI_SDK_SOURCE_ROOT}/include_lib/net/lwip_2_2_0/lwip/src/include"
+    "${JIELI_SDK_SOURCE_ROOT}/include_lib/net/lwip_2_2_0/lwip/src/include/compat"
+    "${JIELI_SDK_SOURCE_ROOT}/include_lib/net/lwip_2_2_0/lwip/port"
+    "${JIELI_SDK_SOURCE_ROOT}/include_lib"
+    "${JIELI_SDK_SOURCE_ROOT}/include_lib/btstack"
+    "${JIELI_SDK_SOURCE_ROOT}/include_lib/btstack/le"
+    "${JIELI_SDK_SOURCE_ROOT}/include_lib/btctrler"
+    "${JIELI_SDK_SOURCE_ROOT}/include_lib/btctrler/port/${JIELI_CPU}"
+    "${JIELI_SDK_SOURCE_ROOT}/include_lib/net"
+    "${JIELI_SDK_SOURCE_ROOT}/include_lib/system"
+    "${JIELI_SDK_SOURCE_ROOT}/include_lib/system/generic"
+    "${JIELI_SDK_SOURCE_ROOT}/include_lib/utils"
+    "${JIELI_SDK_SOURCE_ROOT}/include_lib/utils/syscfg"
+    "${JIELI_SDK_SOURCE_ROOT}/include_lib/utils/event"
 )
 
 set(PLATFORM_NEED_LIBS "")

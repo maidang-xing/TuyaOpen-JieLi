@@ -8,10 +8,8 @@ beside each board. They are now ordinary Kconfig settings under
 config the way it reads every other setting, and a new board is data rather
 than a platform edit.
 
-Values that would name a vendor macro stay semantic in Kconfig -- ``usb_role``
-is ``host`` or ``device``, the panel is its model -- and the mapping to the
-vendor's vocabulary lives here, in the platform. Pin names are the SDK's own
-vocabulary and the board writes them as the vendor headers spell them.
+UART pins use vendor names. Display pins use the same flat numbers as TDD.
+The board media header selects the native LCD driver.
 
 Nothing falls back to a default. A fact the platform acts on is a fact the
 board has to state: a missing setting is a build error naming the symbol, never
@@ -40,13 +38,6 @@ SYMBOL_PREFIX = "CONFIG_" + KCONFIG_PREFIX
 USB_DEVICE_MACROS = {
     "host": "TCFG_HUSB_DEVICE",
     "device": "TCFG_FUSB_DEVICE",
-}
-
-# Panel model -> (the vendor macro that selects its driver, the device name the
-# vendor's LCD registration matches on). A board names the model; which macro
-# and which driver that means is the SDK's business, not the board's.
-PANELS = {
-    "MIPI_480x800_ST7701S": ("TCFG_LCD_MIPI_ST7701S_480x800", "MIPI_480x800_ST7701S"),
 }
 
 # A board names pins the way the vendor headers spell them, IO_PORT<L>_<NN>.
@@ -116,6 +107,8 @@ class LogUart:
 
     port: int
     tx_pin: Optional[str]
+    baudrate: int
+    rx_pin: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -131,10 +124,9 @@ class ServiceUart:
 class Display:
     """The MIPI-DSI panel the board carries."""
 
-    panel_macro: str
     device_name: str
-    reset_io: str
-    backlight_io: str
+    reset_pin: int
+    backlight_pin: int
 
 
 @dataclass(frozen=True)
@@ -198,9 +190,13 @@ def _flag(params: Mapping[str, str], name: str) -> bool:
 def _parse_memory(params: Mapping[str, str]) -> Memory:
     flash = _require_int(params, "FLASH_MIB")
     sdram = _require_int(params, "SDRAM_MIB")
-    for name, value in (("FLASH_MIB", flash), ("SDRAM_MIB", sdram)):
-        if value <= 0:
-            raise BuildError(f"{_symbol(name)} must be positive, found {value}")
+    # Mirror the size branches in the vendor isd_config_rule.c profiles.
+    chip = params.get("CONFIG_CHIP_CHOICE", "").strip()
+    supported_sdram = {"wl82": (2, 8), "wl83": (2, 4, 8, 16, 32, 64)}
+    if flash not in (1, 2, 4, 8, 16, 32, 64):
+        raise BuildError(f"Unsupported CONFIG_JIELI_BOARD_FLASH_MIB={flash} for {chip}")
+    if sdram not in supported_sdram.get(chip, ()):
+        raise BuildError(f"Unsupported CONFIG_JIELI_BOARD_SDRAM_MIB={sdram} for {chip}")
     return Memory(
         flash_mib=flash,
         sdram_mib=sdram,
@@ -212,7 +208,14 @@ def _parse_log_uart(params: Mapping[str, str]) -> LogUart:
     port = _require_int(params, "LOG_UART_PORT")
     if port < 0:
         raise BuildError(f"{_symbol('LOG_UART_PORT')} must not be negative, found {port}")
-    return LogUart(port=port, tx_pin=_text(params, "LOG_UART_TX_PIN") or None)
+    try:
+        baudrate = int(params["CONFIG_JIELI_UART_LOG_BAUDRATE"])
+    except (KeyError, ValueError) as exc:
+        raise BuildError("Missing or invalid CONFIG_JIELI_UART_LOG_BAUDRATE") from exc
+    if not 1200 <= baudrate <= 4000000:
+        raise BuildError(f"Invalid CONFIG_JIELI_UART_LOG_BAUDRATE={baudrate}")
+    return LogUart(port=port, tx_pin=_text(params, "LOG_UART_TX_PIN") or None, baudrate=baudrate,
+                   rx_pin=_text(params, "LOG_UART_RX_PIN") or None)
 
 
 def _parse_service_uart(params: Mapping[str, str]) -> Optional[ServiceUart]:
@@ -234,19 +237,13 @@ def _parse_display(params: Mapping[str, str]) -> Optional[Display]:
     if not _flag(params, "HAS_DISPLAY"):
         return None
     model = _require(params, "DISPLAY_PANEL")
-    known = PANELS.get(model)
-    if known is None:
-        raise BuildError(
-            f"{_symbol('DISPLAY_PANEL')} names panel {model!r}, which this "
-            f"platform has no vendor macro for. It knows: {', '.join(sorted(PANELS))}"
-        )
-    panel_macro, device_name = known
-    return Display(
-        panel_macro=panel_macro,
-        device_name=device_name,
-        reset_io=_require(params, "DISPLAY_RESET_IO"),
-        backlight_io=_require(params, "DISPLAY_BACKLIGHT_IO"),
-    )
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", model):
+        raise BuildError("Invalid DISPLAY_PANEL device name")
+    reset = _require_int(params, "DISPLAY_RESET_PIN")
+    backlight = _require_int(params, "DISPLAY_BACKLIGHT_PIN")
+    if reset == backlight:
+        raise BuildError("LCD reset and backlight must use different pins")
+    return Display(model, reset, backlight)
 
 
 def _parse_usb_device(params: Mapping[str, str]) -> str:
@@ -262,14 +259,24 @@ def _parse_usb_device(params: Mapping[str, str]) -> str:
 
 def _validate_pins(facts: "BoardFacts", chip: str) -> None:
     """Check every pin the board declares against the selected chip's ports."""
+    log = facts.log_uart
+    if log.port > (2 if chip == "wl82" else 4):
+        raise BuildError(f"Unsupported {chip} log UART{log.port}")
+    if log.rx_pin:
+        _check_pin(log.rx_pin, chip, "LOG_UART_RX_PIN")
+        if log.tx_pin == log.rx_pin:
+            raise BuildError("Log UART TX and RX must use distinct pins")
     if facts.log_uart.tx_pin is not None:
         _check_pin(facts.log_uart.tx_pin, chip, "LOG_UART_TX_PIN")
     if facts.service_uart is not None:
         _check_pin(facts.service_uart.tx_pin, chip, "SERVICE_UART_TX_PIN")
         _check_pin(facts.service_uart.rx_pin, chip, "SERVICE_UART_RX_PIN")
     if facts.display is not None:
-        _check_pin(facts.display.reset_io, chip, "DISPLAY_RESET_IO")
-        _check_pin(facts.display.backlight_io, chip, "DISPLAY_BACKLIGHT_IO")
+        for name, pin in (("DISPLAY_RESET_PIN", facts.display.reset_pin),
+                          ("DISPLAY_BACKLIGHT_PIN", facts.display.backlight_pin)):
+            port, bit = divmod(pin, 16)
+            if not 0 <= port < 26 or bit >= _CHIP_PORT_WIDTHS.get(chip, {}).get(chr(65 + port), 0):
+                raise BuildError(f"Invalid {chip} {name}: {pin}")
 
 
 def load_board_facts(params: Mapping[str, str]) -> BoardFacts:
@@ -295,4 +302,52 @@ def load_board_facts(params: Mapping[str, str]) -> BoardFacts:
         display=_parse_display(params),
     )
     _validate_pins(facts, chip)
+    if chip == "wl83" and params.get("CONFIG_ENABLE_PWM") == "y":
+        pins = {}
+        for channel in range(8):
+            if channel >= 4 and params.get(f"CONFIG_ENABLE_JIELI_PWM{channel}_PIN") != "y":
+                continue
+            for suffix in (("_H", "_L") if channel < 4 else ("",)):
+                key = f"CONFIG_JIELI_BOARD_PWM{channel}{suffix}_PIN"
+                value = str(params.get(key, "")).strip()
+                if not value.isdecimal():
+                    raise BuildError(f"Set {key} to an explicit GPIO number")
+                pin = int(value)
+                if pin in pins:
+                    raise BuildError(f"{key} conflicts with {pins[pin]} on GPIO {pin}")
+                pins[pin] = key
+    # TAL CLI uses 115200 even when its optional command groups are disabled.
+    cli = params.get("CONFIG_TUYA_UART_CLI_PORT") or "0"
+    if cli not in ({"0", "1", "2", "3", "4"} if chip == "wl83" else {"0", "1", "2"}):
+        raise BuildError(f"Invalid CONFIG_TUYA_UART_CLI_PORT={cli}")
+    console = int(cli)
+    if facts.service_uart and facts.service_uart.port != console:
+        raise BuildError("Service UART must match CONFIG_TUYA_UART_CLI_PORT")
+    if facts.log_uart.port != console:
+        # Kconfig expresses console pads as IO_PORTx_nn and TKL pads as flat indices.
+        def pad_id(name):
+            port, bit = _PIN_RE.fullmatch(name).groups()
+            return (ord(port) - ord("A")) * 16 + int(bit)
+
+        log_pins = {pad_id(pin) for pin in (facts.log_uart.tx_pin, facts.log_uart.rx_pin) if pin}
+        if facts.service_uart:
+            cli_pins = {pad_id(facts.service_uart.tx_pin), pad_id(facts.service_uart.rx_pin)}
+        else:
+            if chip == "wl82" and console == 2 and params.get("CONFIG_ENABLE_JIELI_UART2") != "y":
+                raise BuildError("Independent CLI UART2 requires CONFIG_ENABLE_JIELI_UART2=y")
+            route = "CLI" if chip == "wl83" and console in (0, 3, 4) else f"UART{console}"
+            keys = [f"{route}_{leg}_PIN" for leg in ("TX", "RX")]
+            cli_pins = {_require_int(params, key) for key in keys if _text(params, key)}
+        if len(cli_pins) != 2 and ("CONFIG_TUYA_UART_CLI_PORT" in params or cli_pins):
+            raise BuildError(f"CLI UART{console} requires distinct TX and RX pins")
+        if log_pins & cli_pins:
+            raise BuildError(f"Log UART{facts.log_uart.port} and CLI UART{console} pins overlap")
+    else:
+        if facts.log_uart.baudrate != 115200:
+            raise BuildError("Shared log and CLI UART requires CONFIG_JIELI_UART_LOG_BAUDRATE=115200")
+        if not facts.log_uart.rx_pin and not facts.service_uart:
+            raise BuildError("Shared log and CLI UART requires CONFIG_JIELI_BOARD_LOG_UART_RX_PIN")
+    if chip == "wl83" and params.get("CONFIG_ENABLE_BOARD_CAMERA_CSI2") == "y":
+        if "IO_PORTE_11" in (facts.log_uart.tx_pin, facts.log_uart.rx_pin):
+            raise BuildError("CAM1 uses PE11 for PWDN. Move the log UART off PE11.")
     return facts

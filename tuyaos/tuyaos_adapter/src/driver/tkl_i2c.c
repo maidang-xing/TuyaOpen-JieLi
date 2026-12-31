@@ -1,3 +1,4 @@
+#include "jieli/jieli_gpio_map.h"
 #include "tkl_i2c.h"
 #include "tuya_error_code.h"
 
@@ -5,9 +6,17 @@
 
 #include "device.h"
 #include "iic.h"
-#include "jieli_pinmux_internal.h"
+#include "jieli/jieli_pinmux_internal.h"
 #include "system/os/pthread.h"
 #include "tkl_system.h"
+
+JIELI_CHECK_PIN(JIELI_BOARD_IIC0_SCL_PIN);
+JIELI_CHECK_PIN(JIELI_BOARD_IIC0_SDA_PIN);
+_Static_assert(JIELI_BOARD_IIC0_SCL_PIN != JIELI_BOARD_IIC0_SDA_PIN, "IIC0 needs distinct pins");
+JIELI_CHECK_PIN(JIELI_BOARD_IIC1_SCL_PIN);
+JIELI_CHECK_PIN(JIELI_BOARD_IIC1_SDA_PIN);
+_Static_assert(JIELI_BOARD_IIC1_SCL_PIN != JIELI_BOARD_IIC1_SDA_PIN, "IIC1 needs distinct pins");
+
 #if defined(JIELI_SELECTED_CHIP_WL83)
 #include "asm/gpio.h"
 #include "asm/iic.h"
@@ -19,32 +28,15 @@
  * devices_init() stalls on that node before the application ever runs - the
  * board then shows neither its panel nor its USB device. Use the vendor macro
  * and state only the fields the board chose. */
-/* Board-declared pins, staged into tuya_board_periph_config.h. The defaults
- * below only apply to a board that declares nothing. */
-#ifndef TUYA_BOARD_IIC0_SCL_PIN
-#define TUYA_BOARD_IIC0_SCL_PIN IO_PORTA_04
-#endif
-#ifndef TUYA_BOARD_IIC0_SDA_PIN
-#define TUYA_BOARD_IIC0_SDA_PIN IO_PORTA_05
-#endif
-#ifndef TUYA_BOARD_IIC1_SCL_PIN
-#define TUYA_BOARD_IIC1_SCL_PIN IO_PORTA_06
-#endif
-#ifndef TUYA_BOARD_IIC1_SDA_PIN
-#define TUYA_BOARD_IIC1_SDA_PIN IO_PORTA_07
-#endif
-#ifndef TUYA_BOARD_IIC2_SCL_PIN
-#define TUYA_BOARD_IIC2_SCL_PIN IO_PORTA_02
-#endif
-#ifndef TUYA_BOARD_IIC2_SDA_PIN
-#define TUYA_BOARD_IIC2_SDA_PIN IO_PORTA_03
-#endif
+JIELI_CHECK_PIN(JIELI_BOARD_IIC2_SCL_PIN);
+JIELI_CHECK_PIN(JIELI_BOARD_IIC2_SDA_PIN);
+_Static_assert(JIELI_BOARD_IIC2_SCL_PIN != JIELI_BOARD_IIC2_SDA_PIN, "IIC2 needs distinct pins");
 
 HW_IIC1_PLATFORM_DATA_BEGIN(s_iic1_pd)
     .role = IIC_ROLE_MASTER,
     .hd_level = GPIO_DRIVE_STRENGTH_2p5mA,
-    .clk_pin = TUYA_BOARD_IIC1_SCL_PIN,
-    .dat_pin = TUYA_BOARD_IIC1_SDA_PIN,
+    .clk_pin = JIELI_BOARD_IIC1_SCL_PIN,
+    .dat_pin = JIELI_BOARD_IIC1_SDA_PIN,
     .io_filter = IIC_FILTER_CLOSE,
     .internal_pull_up_enable = 1,
     .fast_resp = 0,
@@ -64,8 +56,8 @@ REGISTER_DEVICE(iic1_node) = { "iic1", &iic_dev_ops, (void *)&s_iic1_pd };
 HW_IIC0_PLATFORM_DATA_BEGIN(s_iic0_pd)
     .role = IIC_ROLE_MASTER,
     .hd_level = GPIO_DRIVE_STRENGTH_2p5mA,
-    .clk_pin = TUYA_BOARD_IIC0_SCL_PIN,
-    .dat_pin = TUYA_BOARD_IIC0_SDA_PIN,
+    .clk_pin = JIELI_BOARD_IIC0_SCL_PIN,
+    .dat_pin = JIELI_BOARD_IIC0_SDA_PIN,
     .io_filter = 2,
     .internal_pull_up_enable = 1,
     .fast_resp = 0,
@@ -75,16 +67,41 @@ HW_IIC0_PLATFORM_DATA_BEGIN(s_iic0_pd)
 HW_IIC0_PLATFORM_DATA_END()
 REGISTER_DEVICE(iic0_node) = { "iic0", &iic_dev_ops, (void *)&s_iic0_pd };
 
-/* Software IIC (SDK iic2) owns its pins directly, so no pinmux is applied for
- * this port. PA2/PA3 keep it clear of IIC0 (PA4/PA5) and IIC1 (PA6/PA7). */
-SW_IIC_PLATFORM_DATA_BEGIN(s_iic2_pd)
-    .clk_pin = TUYA_BOARD_IIC2_SCL_PIN,
-    .dat_pin = TUYA_BOARD_IIC2_SDA_PIN,
+/* IIC2 is WL83's third hardware IIC controller; its pins can also be
+ * reassigned at run time via tkl_io_pinmux_config(pin, TUYA_IIC2_SCL/SDA). */
+HW_IIC2_PLATFORM_DATA_BEGIN(s_iic2_pd)
+    .role = IIC_ROLE_MASTER,
+    .hd_level = GPIO_DRIVE_STRENGTH_2p5mA,
+    .clk_pin = JIELI_BOARD_IIC2_SCL_PIN,
+    .dat_pin = JIELI_BOARD_IIC2_SDA_PIN,
+    .io_filter = IIC_FILTER_CLOSE,
+    .internal_pull_up_enable = 1,
+    .fast_resp = 0,
+    .slave_addr = 0,
+    .adv_enable = 0,
+    .ie_enable = 0,
+    .stretch_disable = 0,
+    .baudrate = 100000,
+    .timeout_cnt = 40,
+    .reg = NULL,
+HW_IIC2_PLATFORM_DATA_END()
+REGISTER_DEVICE(iic2_node) = { "iic2", &iic_dev_ops, (void *)&s_iic2_pd };
+
+#if defined(ENABLE_JIELI_IIC3)
+JIELI_CHECK_PIN(JIELI_BOARD_IIC3_SCL_PIN);
+JIELI_CHECK_PIN(JIELI_BOARD_IIC3_SDA_PIN);
+_Static_assert(JIELI_BOARD_IIC3_SCL_PIN != JIELI_BOARD_IIC3_SDA_PIN, "IIC3 needs distinct pins");
+/* Software IIC (SDK iic3) owns its pins directly, so no pinmux is applied for
+ * this port. */
+SW_IIC_PLATFORM_DATA_BEGIN(s_iic3_pd)
+    .clk_pin = JIELI_BOARD_IIC3_SCL_PIN,
+    .dat_pin = JIELI_BOARD_IIC3_SDA_PIN,
     .sw_iic_delay = 80,
     .sw_iic_byte_gap_time = 300,
     .hd_level = GPIO_DRIVE_STRENGTH_2p5mA,
 SW_IIC_PLATFORM_DATA_END()
-REGISTER_DEVICE(iic2_node) = { "iic2", &iic_dev_ops, (void *)&s_iic2_pd };
+REGISTER_DEVICE(iic3_node) = { "iic3", &iic_dev_ops, (void *)&s_iic3_pd };
+#endif
 #endif
 
 #if defined(JIELI_SELECTED_CHIP_WL82)
@@ -92,20 +109,6 @@ REGISTER_DEVICE(iic2_node) = { "iic2", &iic_dev_ops, (void *)&s_iic2_pd };
 #include "asm/iic.h"
 #include "init.h"
 #include "ioctl_cmds.h"
-
-/* Board-declared pins, staged into tuya_board_periph_config.h. */
-#ifndef TUYA_BOARD_IIC0_SCL_PIN
-#define TUYA_BOARD_IIC0_SCL_PIN IO_PORTA_00
-#endif
-#ifndef TUYA_BOARD_IIC0_SDA_PIN
-#define TUYA_BOARD_IIC0_SDA_PIN IO_PORTA_01
-#endif
-#ifndef TUYA_BOARD_IIC1_SCL_PIN
-#define TUYA_BOARD_IIC1_SCL_PIN IO_PORTA_07
-#endif
-#ifndef TUYA_BOARD_IIC1_SDA_PIN
-#define TUYA_BOARD_IIC1_SDA_PIN IO_PORTA_08
-#endif
 
 /* IIC ports on WL82, as the adapter presents them to the application:
  *
@@ -124,23 +127,15 @@ REGISTER_DEVICE(iic2_node) = { "iic2", &iic_dev_ops, (void *)&s_iic2_pd };
  * back to software, which is what "software IIC supports arbitrary pins" means
  * for a caller.
  *
- * The pins are board-staged integers, so this is a compile-time decision.
+ * The pins are Kconfig constants, so this is a compile-time decision.
  */
-#define JIELI_IIC_PIN_PAIR(scl, sda, a, b)                                                                           \
-    ((((scl) == (a)) && ((sda) == (b))) || (((scl) == (b)) && ((sda) == (a))))
-
-#define JIELI_IIC1_IS_SOFTWARE                                                                                        \
-    (!(JIELI_IIC_PIN_PAIR(TUYA_BOARD_IIC1_SCL_PIN, TUYA_BOARD_IIC1_SDA_PIN, IO_PORTA_07, IO_PORTA_08) ||               \
-       JIELI_IIC_PIN_PAIR(TUYA_BOARD_IIC1_SCL_PIN, TUYA_BOARD_IIC1_SDA_PIN, IO_PORTC_01, IO_PORTC_02) ||               \
-       JIELI_IIC_PIN_PAIR(TUYA_BOARD_IIC1_SCL_PIN, TUYA_BOARD_IIC1_SDA_PIN, IO_PORT_USB_DPA, IO_PORT_USB_DMA)))
-
 /* Mirror the WL82 SDK hardware-IIC platform data. The pins come from the board,
  * and iic_init() stores this object directly as the device's hardware
  * configuration, so every field stays initialized. */
 #if JIELI_IIC1_IS_SOFTWARE
 SW_IIC_PLATFORM_DATA_BEGIN(s_iic1_pd)
-    .clk_pin = TUYA_BOARD_IIC1_SCL_PIN,
-    .dat_pin = TUYA_BOARD_IIC1_SDA_PIN,
+    .clk_pin = JIELI_BOARD_IIC1_SCL_PIN,
+    .dat_pin = JIELI_BOARD_IIC1_SDA_PIN,
     .sw_iic_delay = 50,
 SW_IIC_PLATFORM_DATA_END()
 REGISTER_DEVICE(iic1_node) = {"iic1", &iic_dev_ops, (void *)&s_iic1_pd};
@@ -152,8 +147,8 @@ static struct hw_iic_platform_data s_iic1_pd = {
         .p_iic_device = &s_iic1_dev,
     },
     .iic = {
-        .clk_pin = TUYA_BOARD_IIC1_SCL_PIN,
-        .dat_pin = TUYA_BOARD_IIC1_SDA_PIN,
+        .clk_pin = JIELI_BOARD_IIC1_SCL_PIN,
+        .dat_pin = JIELI_BOARD_IIC1_SDA_PIN,
         .baudrate = 0x3fu,
         .occupy_reg = (u32)(uintptr_t)&JL_IOMAP->CON1,
         .occupy_io_mask = ~(BIT(18) | BIT(19)),
@@ -174,8 +169,8 @@ REGISTER_DEVICE(iic1_node) = {"iic1", &iic_dev_ops, &s_iic1_pd};
 /* WL82 has no hardware IIC0: its iic0 is the vendor software IIC. Register it
  * here because the staged demo board does not; the pins come from the board. */
 SW_IIC_PLATFORM_DATA_BEGIN(s_iic0_pd)
-    .clk_pin = TUYA_BOARD_IIC0_SCL_PIN,
-    .dat_pin = TUYA_BOARD_IIC0_SDA_PIN,
+    .clk_pin = JIELI_BOARD_IIC0_SCL_PIN,
+    .dat_pin = JIELI_BOARD_IIC0_SDA_PIN,
     .sw_iic_delay = 50,
 SW_IIC_PLATFORM_DATA_END()
 REGISTER_DEVICE(iic0_node) = {"iic0", &iic_dev_ops, (void *)&s_iic0_pd};
@@ -185,9 +180,14 @@ REGISTER_DEVICE(iic0_node) = {"iic0", &iic_dev_ops, (void *)&s_iic0_pd};
  * ioctl names and lock semantics, mapped below. This path supports 7-bit
  * addresses; slave mode, IRQ completion and register-width control are not
  * exposed by these device APIs. */
+#if defined(JIELI_SELECTED_CHIP_WL83)
+#define TKL_I2C_PORT_MAX 4
+#else
 #define TKL_I2C_PORT_MAX 3
+#endif
 
 static void *s_i2c_handles[TKL_I2C_PORT_MAX];
+static uint8_t s_i2c_close_pending[TKL_I2C_PORT_MAX];
 static uint32_t s_i2c_speed_hz[TKL_I2C_PORT_MAX];
 /* Retain the vendor bus lock across repeated-start operations. */
 static uint8_t s_i2c_bus_held[TKL_I2C_PORT_MAX];
@@ -231,13 +231,18 @@ static const char *jieli_i2c_device_name(TUYA_I2C_NUM_E port)
         return "iic0";
     }
 #if defined(JIELI_SELECTED_CHIP_WL83)
-    /* wl83 registers iic0..iic2 in its board profile. */
+    /* wl83 registers iic0..iic2 as hardware IIC and iic3 as software IIC. */
     if (port == TUYA_I2C_NUM_1) {
         return "iic1";
     }
     if (port == TUYA_I2C_NUM_2) {
         return "iic2";
     }
+#if defined(ENABLE_JIELI_IIC3)
+    if (port == TUYA_I2C_NUM_3) {
+        return "iic3";
+    }
+#endif
 #else
     /* AC79_DevKitBoard's board file registers iic0 and iic1 only: "iic0" is a
      * software IIC and "iic1" the hardware one. Both are usable through the
@@ -304,7 +309,7 @@ static int jieli_i2c_valid(TUYA_I2C_NUM_E port)
 static int jieli_i2c_is_software(TUYA_I2C_NUM_E port)
 {
 #if defined(JIELI_SELECTED_CHIP_WL83)
-    return port == TUYA_I2C_NUM_2;
+    return port == TUYA_I2C_NUM_3;
 #else
 #if JIELI_IIC1_IS_SOFTWARE
     /* iic1 is registered as the software IIC (its pins are outside what the
@@ -341,6 +346,17 @@ static OPERATE_RET jieli_i2c_set_speed(TUYA_I2C_NUM_E port, uint32_t speed_hz)
 #endif
 }
 
+static OPERATE_RET jieli_i2c_close_locked(TUYA_I2C_NUM_E port)
+{
+    if (dev_close(s_i2c_handles[port]) != 0) {
+        s_i2c_close_pending[port] = 1;
+        return OPRT_COM_ERROR;
+    }
+    s_i2c_handles[port] = NULL;
+    s_i2c_close_pending[port] = 0;
+    return OPRT_OK;
+}
+
 OPERATE_RET tkl_i2c_init(TUYA_I2C_NUM_E port, const TUYA_IIC_BASE_CFG_T *cfg)
 {
     const char *name;
@@ -350,7 +366,39 @@ OPERATE_RET tkl_i2c_init(TUYA_I2C_NUM_E port, const TUYA_IIC_BASE_CFG_T *cfg)
         return OPRT_INVALID_PARM;
     }
     name = jieli_i2c_device_name(port);
-    if (name == NULL) return OPRT_NOT_SUPPORTED;
+    if (name == NULL) {
+        return OPRT_NOT_SUPPORTED;
+    }
+#if defined(JIELI_BOARD_CAMERA_DVP)
+    /* dev_open installs the default pads before any remap. IIC0 belongs to the sensor. */
+    if (port == TUYA_I2C_NUM_1 && (jieli_media_pin_reserved(JIELI_BOARD_IIC1_SCL_PIN) ||
+                                   jieli_media_pin_reserved(JIELI_BOARD_IIC1_SDA_PIN))) {
+        return OPRT_NOT_SUPPORTED;
+    }
+#elif defined(JIELI_BOARD_CAMERA_SPI)
+    /* Only IIC1 may drive the sensor pair through TKL. Keep the vendor IIC0 node. */
+    if (port == TUYA_I2C_NUM_0 && (jieli_media_pin_reserved(JIELI_BOARD_IIC0_SCL_PIN) ||
+                                   jieli_media_pin_reserved(JIELI_BOARD_IIC0_SDA_PIN))) {
+        return OPRT_NOT_SUPPORTED;
+    }
+#endif
+    /* The SDK touches the board pads in dev_open before replaying a custom route. */
+    static const unsigned pads[][2] = {
+        {JIELI_BOARD_IIC0_SCL_PIN, JIELI_BOARD_IIC0_SDA_PIN},
+        {JIELI_BOARD_IIC1_SCL_PIN, JIELI_BOARD_IIC1_SDA_PIN},
+#if defined(JIELI_SELECTED_CHIP_WL83)
+        {JIELI_BOARD_IIC2_SCL_PIN, JIELI_BOARD_IIC2_SDA_PIN},
+#if defined(ENABLE_JIELI_IIC3)
+        {JIELI_BOARD_IIC3_SCL_PIN, JIELI_BOARD_IIC3_SDA_PIN},
+#endif
+#endif
+    };
+    if ((unsigned)port >= sizeof(pads) / sizeof(pads[0])) return OPRT_NOT_SUPPORTED;
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    if (jieli_pinmux_uart_busy(pads[port][0]) || jieli_pinmux_uart_busy(pads[port][1])) return OPRT_NOT_SUPPORTED;
+#else
+    if (jieli_console_pin(pads[port][0]) || jieli_console_pin(pads[port][1])) return OPRT_NOT_SUPPORTED;
+#endif
     if (cfg->role != TUYA_IIC_MODE_MASTER) {
         return OPRT_NOT_SUPPORTED;
     }
@@ -387,6 +435,10 @@ OPERATE_RET tkl_i2c_init(TUYA_I2C_NUM_E port, const TUYA_IIC_BASE_CFG_T *cfg)
 #endif
     if (jieli_i2c_state_lock(port) != OPRT_OK) return OPRT_COM_ERROR;
     if (s_i2c_handles[port] != NULL) {
+        if (s_i2c_close_pending[port]) {
+            jieli_i2c_state_unlock(port);
+            return OPRT_COM_ERROR;
+        }
         /* A pending transaction spans API calls, so the state mutex alone
          * cannot keep its transfer configuration stable between calls. */
         if (s_i2c_bus_held[port]) {
@@ -406,14 +458,12 @@ OPERATE_RET tkl_i2c_init(TUYA_I2C_NUM_E port, const TUYA_IIC_BASE_CFG_T *cfg)
     }
     /* Apply any saved route after the SDK's board/device open setup. */
     if (!jieli_i2c_is_software(port) && jieli_pinmux_iic_apply(port) != OPRT_OK) {
-        dev_close(s_i2c_handles[port]);
-        s_i2c_handles[port] = NULL;
+        (void)jieli_i2c_close_locked(port);
         jieli_i2c_state_unlock(port);
         return OPRT_COM_ERROR;
     }
     if (jieli_i2c_set_speed(port, speed_hz) != OPRT_OK) {
-        dev_close(s_i2c_handles[port]);
-        s_i2c_handles[port] = NULL;
+        (void)jieli_i2c_close_locked(port);
         jieli_i2c_state_unlock(port);
         return OPRT_COM_ERROR;
     }
@@ -442,11 +492,10 @@ OPERATE_RET tkl_i2c_deinit(TUYA_I2C_NUM_E port)
         jieli_i2c_state_unlock(port);
         return OPRT_OS_ADAPTER_I2C_BUS_ERR;
     }
-    if (dev_close(s_i2c_handles[port]) != 0) {
+    if (jieli_i2c_close_locked(port) != OPRT_OK) {
         jieli_i2c_state_unlock(port);
         return OPRT_COM_ERROR;
     }
-    s_i2c_handles[port] = NULL;
     jieli_i2c_state_unlock(port);
     return OPRT_OK;
 }
@@ -502,7 +551,7 @@ OPERATE_RET tkl_i2c_master_send(TUYA_I2C_NUM_E port, uint16_t dev_addr, const vo
     }
 
     if (jieli_i2c_state_lock(port) != OPRT_OK) return OPRT_COM_ERROR;
-    if (s_i2c_handles[port] == NULL) {
+    if (s_i2c_handles[port] == NULL || s_i2c_close_pending[port]) {
         jieli_i2c_state_unlock(port);
         return OPRT_INVALID_PARM;
     }
@@ -550,7 +599,7 @@ OPERATE_RET tkl_i2c_master_receive(TUYA_I2C_NUM_E port, uint16_t dev_addr, void 
     }
 
     if (jieli_i2c_state_lock(port) != OPRT_OK) return OPRT_COM_ERROR;
-    if (s_i2c_handles[port] == NULL) {
+    if (s_i2c_handles[port] == NULL || s_i2c_close_pending[port]) {
         jieli_i2c_state_unlock(port);
         return OPRT_INVALID_PARM;
     }
@@ -655,7 +704,7 @@ OPERATE_RET tkl_i2c_reset(TUYA_I2C_NUM_E port)
         return OPRT_INVALID_PARM;
     }
     if (jieli_i2c_state_lock(port) != OPRT_OK) return OPRT_COM_ERROR;
-    if (s_i2c_handles[port] == NULL) {
+    if (s_i2c_handles[port] == NULL || s_i2c_close_pending[port]) {
         jieli_i2c_state_unlock(port);
         return OPRT_INVALID_PARM;
     }
@@ -668,11 +717,10 @@ OPERATE_RET tkl_i2c_reset(TUYA_I2C_NUM_E port)
         jieli_i2c_state_unlock(port);
         return OPRT_OS_ADAPTER_I2C_BUS_ERR;
     }
-    if (dev_close(s_i2c_handles[port]) != 0) {
+    if (jieli_i2c_close_locked(port) != OPRT_OK) {
         jieli_i2c_state_unlock(port);
         return OPRT_COM_ERROR;
     }
-    s_i2c_handles[port] = NULL;
     s_i2c_handles[port] = dev_open(jieli_i2c_device_name(port), NULL);
     if (s_i2c_handles[port] == NULL) {
         rt = OPRT_OS_ADAPTER_I2C_TRANS_ERR;
@@ -684,8 +732,7 @@ OPERATE_RET tkl_i2c_reset(TUYA_I2C_NUM_E port)
     rt = jieli_i2c_is_software(port) ? OPRT_OK : jieli_pinmux_iic_apply(port);
     if (rt == OPRT_OK) rt = jieli_i2c_set_speed(port, s_i2c_speed_hz[port]);
     if (rt != OPRT_OK) {
-        (void)dev_close(s_i2c_handles[port]);
-        s_i2c_handles[port] = NULL;
+        (void)jieli_i2c_close_locked(port);
         rt = OPRT_COM_ERROR;
     }
 out:

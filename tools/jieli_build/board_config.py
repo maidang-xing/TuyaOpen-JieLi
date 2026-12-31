@@ -9,8 +9,7 @@ from pathlib import Path
 from typing import Optional
 
 from .errors import BuildError
-from .audio_profile import AudioProfile
-from .board_facts import BoardFacts, LogUart, ServiceUart
+from .board_facts import BoardFacts, LogUart
 from .staging_fs import write_staged_bytes, write_staged_text
 
 # The UART platform data names both the pins and the port group they belong to
@@ -18,504 +17,96 @@ from .staging_fs import write_staged_bytes, write_staged_text
 # pins; the group is derived from them, because the schema has no field for it
 # and a pin pair is what actually selects the group.
 _PIN_PATTERN = re.compile(r"^IO_PORT([A-Z])_(\d{1,2})$")
-_ADC_INIT_CALL = re.compile(r"\badc_init\s*\(\s*\)\s*;")
+
+_UART_GROUPS = {
+    0: {"PORTA_5_6", "PORTB_1_2", "PORTA_3_4", "PORTH_0_1"},
+    1: {"PORTH_6_7", "PORTC_3_4", "PORTB_3_4"},
+    2: {"PORTH_2_3", "PORTC_9_10", "PORTB_6_7", "PORTE_0_1"},
+}
 
 
-def _mask_c_noncode(content: str, *, reject_line_comment_continuation: bool = False) -> str:
-    """Mask comments and literals while preserving source offsets and lines."""
-    masked = list(content)
-    state = "code"
-    index = 0
-    while index < len(content):
-        char = content[index]
-        next_char = content[index + 1] if index + 1 < len(content) else ""
-        if state == "code":
-            if char == "/" and next_char == "/":
-                masked[index] = masked[index + 1] = " "
-                index += 2
-                state = "line_comment"
-                continue
-            if char == "/" and next_char == "*":
-                masked[index] = masked[index + 1] = " "
-                index += 2
-                state = "block_comment"
-                continue
-            if char in ('"', "'"):
-                masked[index] = " "
-                state = "string" if char == '"' else "char"
-        elif state in ("line_comment", "block_comment", "string", "char"):
-            if char not in "\r\n":
-                masked[index] = " "
-            if state == "line_comment" and char == "\\" and next_char in "\r\n":
-                # C phase-2 line splicing extends // comments across this newline.
-                if reject_line_comment_continuation:
-                    raise BuildError("board_init has a continued // comment; cannot safely stage ADC init")
-                if next_char == "\r" and index + 2 < len(content) and content[index + 2] == "\n":
-                    index += 3
-                else:
-                    index += 2
-                continue
-            if state == "line_comment" and char in "\r\n":
-                state = "code"
-            elif state == "block_comment" and char == "*" and next_char == "/":
-                masked[index + 1] = " "
-                index += 2
-                state = "code"
-                continue
-            elif state in ("string", "char"):
-                if char == "\\" and index + 1 < len(content):
-                    if content[index + 1] not in "\r\n":
-                        masked[index + 1] = " "
-                    index += 2
-                    continue
-                if (state == "string" and char == '"') or (state == "char" and char == "'"):
-                    state = "code"
-        index += 1
-    return "".join(masked)
+def _uart_block(port, tx, rx, baud, debug):
+    """Render a complete demo_hello UART record, never patch individual fields."""
+    if port not in _UART_GROUPS or not tx:
+        raise BuildError(f"Unsupported UART{port} or missing TX")
+    group = "PORT_REMAP"
+    a, b = _PIN_PATTERN.fullmatch(tx), _PIN_PATTERN.fullmatch(rx)
+    if not debug and a and b and a[1] == b[1]:
+        candidate = f"PORT{a[1]}_{int(a[2])}_{int(b[2])}"
+        if candidate in _UART_GROUPS[port]:
+            group = candidate
+    channel = 0 if debug else 1
+    channels = ""
+    if group == "PORT_REMAP":
+        channels = f"    .output_channel = OUTPUT_CHANNEL{channel},\n"
+        if rx != "-1":
+            # WL82 ChatBot reuses input 0. Keep RX tied to the controller
+            # even when it also carries logs (TKL uart1 uses input 2).
+            channels += f"    .input_channel = INPUT_CHANNEL{port + 1},\n"
+    return f"""UART{port}_PLATFORM_DATA_BEGIN(uart{port}_data)
+    .baudrate = {baud},
+    .port = {group},
+{channels}    .tx_pin = {tx},
+    .rx_pin = {rx},
+    .max_continue_recv_cnt = 1024,
+    .idle_sys_clk_cnt = 500000,
+    .clk_src = PLL_48M,
+    .flags = {"UART_DEBUG" if debug else "0"},
+UART{port}_PLATFORM_DATA_END();"""
 
 
-def _board_init_body(content: str) -> tuple[int, int]:
-    """Return the opening and closing brace offsets for board_init()."""
-    masked = _mask_c_noncode(content)
-    match = re.search(r"void\s+board_init\s*\([^)]*\)\s*\{", masked)
-    if match is None:
-        raise BuildError("Jieli board file has no board_init function")
-    opening = masked.find("{", match.start(), match.end())
-    brace_depth = 0
-    conditional_depth = 0
-    in_function = False
-    line_offset = 0
-    for line in masked.splitlines(keepends=True):
-        line_end = line_offset + len(line)
-        directive = re.match(r"\s*#\s*(\w+)\b", line)
-        if directive:
-            if in_function and any(char in line for char in "{}"):
-                raise BuildError("board_init preprocessor directive contains braces")
-            if in_function and line.rstrip("\r\n").endswith("\\"):
-                raise BuildError("board_init has a continued preprocessor directive")
-            command = directive.group(1)
-            if command in ("if", "ifdef", "ifndef"):
-                conditional_depth += 1
-            elif command == "endif":
-                conditional_depth -= 1
-                if conditional_depth < 0:
-                    raise BuildError("board_init has an unmatched #endif before its body")
-        elif conditional_depth and (in_function or line_offset <= opening < line_end) and any(
-            char in "{}" for char in line[max(0, opening - line_offset):]
-        ):
-            raise BuildError("board_init conditional branch contains braces")
-
-        for offset in range(max(opening, line_offset), line_end):
-            if offset == opening:
-                in_function = True
-            if not in_function or directive:
-                continue
-            if masked[offset] == "{":
-                brace_depth += 1
-            elif masked[offset] == "}":
-                brace_depth -= 1
-                if brace_depth == 0:
-                    body = content[opening + 1:offset]
-                    _mask_c_noncode(body, reject_line_comment_continuation=True)
-                    return opening, offset
-        line_offset = line_end
-    raise BuildError("Jieli board_init function has unbalanced braces")
+def configure_wl82_uarts(board_file: Path, facts: BoardFacts) -> None:
+    """The pinned WL82 demo has one UART2 definition and one UART2 node."""
+    log, service = facts.log_uart, facts.service_uart
+    if not log.tx_pin:
+        raise BuildError(f"{facts.board}: missing TX for log UART{log.port}")
+    text = board_file.read_text(encoding="utf-8")
+    start = "UART2_PLATFORM_DATA_BEGIN(uart2_data)"
+    stop = "UART2_PLATFORM_DATA_END();"
+    if text.count(start) != 1 or text.count(stop) != 1 or text.index(stop) < text.index(start):
+        raise BuildError(f"{board_file}: expected one UART2 definition")
+    original = text[text.index(start):text.index(stop) + len(stop)]
+    records = {2: original, log.port: _uart_block(log.port, log.tx_pin, log.rx_pin or "-1", log.baudrate, True)}
+    if service:
+        shared = service.port == log.port
+        if shared:
+            if not log.rx_pin and service.rx_pin == log.tx_pin:
+                raise BuildError("Shared UART requires distinct TX and RX pins")
+            records[service.port] = _uart_block(log.port, log.tx_pin, log.rx_pin or service.rx_pin,
+                                                log.baudrate, True)
+        else:
+            if {log.tx_pin, log.rx_pin} & {service.tx_pin, service.rx_pin}:
+                raise BuildError("Log and service UART pins overlap")
+            records[service.port] = _uart_block(service.port, service.tx_pin, service.rx_pin, 115200, False)
+    table = "REGISTER_DEVICES(device_table) = {"
+    for port in sorted(records):
+        if port != 2:
+            name = f"uart{port}"
+            text = _replace_once(text, board_file, table,
+                                 table + f'\n    {{"{name}", &uart_dev_ops, (void *)&{name}_data }},')
+    text = _replace_once(text, board_file, original, "\n\n".join(records[n] for n in sorted(records)))
+    text = _replace_once(text, board_file, "uart_init(&uart2_data);", f"uart_init(&uart{log.port}_data);")
+    write_staged_text(board_file, text)
 
 
-def _board_init_adc_call_count(content: str) -> int:
-    opening, closing = _board_init_body(content)
-    body = content[opening + 1 : closing]
-    # Comments and literals are not executable calls; masking preserves offsets.
-    body = _mask_c_noncode(body)
-    return len(_ADC_INIT_CALL.findall(body))
+def configure_wl83_uart(board_file: Path, board_header: Path, log: LogUart) -> None:
+    """Keep the vendor debug record and select its controller in the staged SDK."""
+    header = board_header.read_text(encoding="utf-8")
+    settings = {"TCFG_UART0_BAUDRATE": str(log.baudrate), "TCFG_UART0_RX_IO": log.rx_pin or "(-1)"}
+    if log.tx_pin:
+        settings["TCFG_DEBUG_PORT"] = log.tx_pin
+    for macro, value in settings.items():
+        header, count = re.subn(rf"(?m)^(#define[ \t]+{macro}[ \t]+)\S+", rf"\g<1>{value}", header)
+        if count != 1:
+            raise BuildError(f"Expected one {macro} in {board_header}")
+    text = board_file.read_text(encoding="utf-8")
+    for suffix in ("BEGIN", "END"):
+        token = f"UART0_PLATFORM_DATA_{suffix}"
+        text = _replace_once(text, board_file, token, f"UART{log.port}_PLATFORM_DATA_{suffix}")
+    text = _replace_once(text, board_file, '"uart0", &uart_dev_ops', f'"uart{log.port}", &uart_dev_ops')
+    write_staged_text(board_header, header)
+    write_staged_text(board_file, text)
 
-
-def _make_adc_call_unconditional(content: str) -> str:
-    """Keep ADC init unconditional without changing its board_init sequence point.
-
-    We do not evaluate preprocessor expressions: the effective definitions can
-    come from nested includes and build flags. Only a one-line #if/#endif block
-    containing exactly the call can be safely moved. Other conditional shapes
-    fail staging rather than guessing about execution or initialization order.
-    """
-    opening, closing = _board_init_body(content)
-    body = content[opening + 1:closing]
-    masked = _mask_c_noncode(body)
-    match = _ADC_INIT_CALL.search(masked)
-    if match is None:
-        raise BuildError("Could not locate executable adc_init() in board_init")
-
-    lines = body.splitlines(keepends=True)
-    offsets: list[int] = []
-    offset = 0
-    for line in lines:
-        offsets.append(offset)
-        offset += len(line)
-    call_line_index = next(
-        (index for index, start in enumerate(offsets) if start <= match.start() < start + len(lines[index])),
-        None,
-    )
-    if call_line_index is None:
-        raise BuildError("Could not identify adc_init() line in board_init")
-
-    call_line = lines[call_line_index]
-    call_line_start = offsets[call_line_index]
-    if masked[call_line_start:match.start()].strip() or masked[match.end():call_line_start + len(call_line)].strip():
-        raise BuildError("adc_init() shares a line with other code; cannot safely relocate it")
-
-    depth = 0
-    for index in range(call_line_index):
-        directive = re.match(r"\s*#\s*(if|ifdef|ifndef|endif)\b", lines[index])
-        if directive:
-            depth += 1 if directive.group(1) != "endif" else -1
-    if depth == 0:
-        return content
-
-    # Accept only a top-level guard directly wrapping this call. This keeps
-    # placement relative to surrounding hardware initialization and rejects
-    # nested guards, #else/#elif, and wider condition-controlled sequences.
-    if call_line_index == 0 or call_line_index + 1 >= len(lines):
-        raise BuildError("Conditionally guarded adc_init() has no simple #if/#endif wrapper")
-    guard_line = lines[call_line_index - 1]
-    end_line = lines[call_line_index + 1]
-    if not re.match(r"\s*#\s*if\b", guard_line) or not re.match(r"\s*#\s*endif\b", end_line):
-        raise BuildError("Conditionally guarded adc_init() uses #else/#elif or a complex guard")
-    if depth != 1:
-        raise BuildError("Conditionally guarded adc_init() is nested; cannot safely relocate it")
-    if masked[offsets[call_line_index - 1] + len(guard_line):call_line_start].strip():
-        raise BuildError("Conditionally guarded adc_init() has intervening code")
-    end_start = offsets[call_line_index + 1]
-    if masked[call_line_start + len(call_line):end_start].strip():
-        raise BuildError("Conditionally guarded adc_init() has intervening code")
-
-    indentation = re.match(r"[ \t]*", call_line).group(0)
-    newline = "\r\n" if "\r\n" in body else "\n"
-    inserted_call = f"{indentation}adc_init();{newline}"
-    guard_start = offsets[call_line_index - 1]
-    body = (
-        body[:guard_start]
-        + inserted_call
-        + body[guard_start:call_line_start]
-        + body[call_line_start:call_line_start + (match.start() - call_line_start)]
-        + body[match.end():]
-    )
-    return content[:opening + 1] + body + content[closing:]
-
-# The port-group macros the wl82 SDK's asm/uart.h defines, and the only values a
-# UART platform-data block may name. The header lists exactly these, so a pair
-# that is not among them has no macro to expand to: the generated block would
-# name an identifier the vendor headers never define, and the compile would fail
-# inside SDK code rather than here.
-#
-# A pair that is not among them has no macro to expand to: the generated block
-# would name an identifier the vendor headers never define, and the compile
-# would fail inside SDK code rather than here.
-UART_PORT_GROUPS = (
-    "PORTA_3_4", "PORTA_5_6",
-    "PORTB_1_2", "PORTB_3_4", "PORTB_6_7",
-    "PORTC_3_4", "PORTC_9_10",
-    "PORTE_0_1",
-    "PORTH_0_1", "PORTH_2_3", "PORTH_6_7",
-)
-
-
-def _uart_port_group(tx_pin: str, rx_pin: str) -> str:
-    """Return the vendor port-group macro for a same-port TX/RX pin pair.
-
-    The macro has to be one the SDK actually defines; see UART_PORT_GROUPS. A
-    pair on the same port can still name a group the SDK has no macro for, and
-    synthesising the name from the pins would hide that until the vendor header
-    rejects it.
-    """
-    tx = _PIN_PATTERN.match(tx_pin)
-    rx = _PIN_PATTERN.match(rx_pin)
-    if tx is None or rx is None or tx.group(1) != rx.group(1):
-        raise BuildError(
-            f"service UART pins {tx_pin!r}/{rx_pin!r} are not a same-port "
-            f"IO_PORT<X>_<n> pair, so no port group can be derived for them"
-        )
-    port_group = f"PORT{tx.group(1)}_{int(tx.group(2))}_{int(rx.group(2))}"
-    if port_group not in UART_PORT_GROUPS:
-        raise BuildError(
-            f"service UART pins {tx_pin!r}/{rx_pin!r} name the port group "
-            f"{port_group}, which this SDK does not define. It defines: "
-            f"{', '.join(UART_PORT_GROUPS)}"
-        )
-    return port_group
-
-
-def configure_log_uart_block(
-    board_file: Path, uart_port: int, baudrate: int, facts: BoardFacts
-) -> None:
-    """Program the board's documented log UART into the staged board file.
-
-    This is the wl82 layout, where the log UART is a UART platform-data block in
-    the demo's board.c. The port is asserted against the board's own declaration
-    so a build that selected a different controller fails rather than logging
-    into nothing.
-    """
-    log_uart: LogUart = facts.log_uart
-    if uart_port != log_uart.port:
-        raise BuildError(
-            f"{facts.board} logs on SDK UART{log_uart.port}, but the build "
-            f"selected UART{uart_port}"
-        )
-    if log_uart.tx_pin is None:
-        raise BuildError(
-            f"{facts.board} logs on UART{log_uart.port} but declares no tx_pin, "
-            f"which this chip's board file has to rewrite"
-        )
-    if not board_file.is_file():
-        return
-
-    name = f"uart{log_uart.port}"
-    content = board_file.read_text(encoding="utf-8")
-    marker = f"UART{log_uart.port}_PLATFORM_DATA_BEGIN({name}_data)"
-    end = f"UART{log_uart.port}_PLATFORM_DATA_END();"
-    start = content.find(marker)
-    if start < 0:
-        # The wl82 demo board carries only the vendor's UART2 block, so a new
-        # log UART is inserted ahead of it.
-        uart2_marker = "UART2_PLATFORM_DATA_BEGIN(uart2_data)"
-        insertion = content.find(uart2_marker)
-        if insertion < 0:
-            raise BuildError(f"Jieli board file has no UART2 insertion point: {board_file}")
-        uart_block = (
-            f"UART{log_uart.port}_PLATFORM_DATA_BEGIN({name}_data)\n"
-            f"    .baudrate = {baudrate},\n"
-            "    .port = PORT_REMAP,\n"
-            "    .output_channel = OUTPUT_CHANNEL0,\n"
-            f"    .tx_pin = {log_uart.tx_pin},\n"
-            "    .rx_pin = -1,\n"
-            "    .max_continue_recv_cnt = 1024,\n"
-            "    .idle_sys_clk_cnt = 500000,\n"
-            "    .clk_src = PLL_48M,\n"
-            "    .flags = UART_DEBUG,\n"
-            f"UART{log_uart.port}_PLATFORM_DATA_END();\n\n"
-        )
-        content = content[:insertion] + uart_block + content[insertion:]
-    else:
-        finish = content.find(end, start)
-        if finish < 0:
-            raise BuildError(
-                f"Jieli board file has an incomplete UART{log_uart.port} block: {board_file}"
-            )
-        finish += len(end)
-        uart_block = content[start:finish]
-        replacements = (
-            (r"\.baudrate\s*=\s*\d+\s*,", f".baudrate = {baudrate},"),
-            (r"\.port\s*=\s*[^,]+,", ".port = PORT_REMAP,"),
-            (r"\.output_channel\s*=\s*[^,]+,", ".output_channel = OUTPUT_CHANNEL0,"),
-            (r"\.tx_pin\s*=\s*[^,]+,", f".tx_pin = {log_uart.tx_pin},"),
-            (r"\.rx_pin\s*=\s*[^,]+,", ".rx_pin = -1,"),
-        )
-        for pattern, replacement in replacements:
-            uart_block, count = re.subn(pattern, replacement, uart_block, count=1)
-            if count != 1:
-                raise BuildError(
-                    f"UART{log_uart.port} log setting was not found in {board_file}"
-                )
-        content = content[:start] + uart_block + content[finish:]
-
-    # The vendor's debug_uart_init still points at the UART2 block it was
-    # written for; the log UART it must initialize is the board's.
-    init_marker = "uart_init(&uart2_data);"
-    content, count = (
-        content.replace(init_marker, f"uart_init(&{name}_data);", 1),
-        content.count(init_marker),
-    )
-    if count != 1:
-        raise BuildError(f"Jieli debug_uart_init does not initialize UART2 in {board_file}")
-    write_staged_text(board_file, content)
-
-def configure_log_uart_baudrate(
-    board_header: Path, uart_port: int, baudrate: int, facts: BoardFacts
-) -> None:
-    """Set the board's documented log UART baud in the staged board profile.
-
-    This is the wl83 layout, where the log UART is the vendor board profile's
-    ``TCFG_UART<n>_BAUDRATE``. The port is asserted against the board's own
-    declaration for the same reason as the wl82 block hook.
-    """
-    log_uart: LogUart = facts.log_uart
-    if uart_port != log_uart.port:
-        raise BuildError(
-            f"{facts.board} logs on SDK UART{log_uart.port}, but the build "
-            f"selected UART{uart_port}"
-        )
-    content = board_header.read_text(encoding="utf-8")
-    content, count = re.subn(
-        rf"(#define\s+TCFG_UART{log_uart.port}_BAUDRATE\s+)\d+",
-        rf"\g<1>{baudrate}",
-        content,
-        count=1,
-    )
-    if count != 1:
-        raise BuildError(
-            f"UART{log_uart.port} baudrate was not found in {board_header}"
-        )
-    write_staged_text(board_header, content)
-
-def configure_service_uart(board_file: Path, facts: BoardFacts) -> None:
-    """Route the Tuya logical UART0/TAL CLI to the board's service UART.
-
-    The UART index, the pins and the port group all come from the board's facts;
-    only the platform-data shape is the vendor's.
-    """
-    service: Optional[ServiceUart] = facts.service_uart
-    if service is None:
-        raise BuildError(f"{facts.board} declares no service UART to configure")
-    if not board_file.is_file():
-        return
-
-    name = f"uart{service.port}"
-    shared_with_log = facts.log_uart is not None and service.port == facts.log_uart.port
-    port_specific_groups = {
-        0: {"PORTA_5_6", "PORTB_1_2", "PORTA_3_4", "PORTH_0_1"},
-        1: {"PORTH_6_7", "PORTC_3_4", "PORTB_3_4"},
-        2: {"PORTH_2_3", "PORTC_9_10", "PORTB_6_7", "PORTE_0_1"},
-    }
-    tx_match = _PIN_PATTERN.match(service.tx_pin)
-    rx_match = _PIN_PATTERN.match(service.rx_pin)
-    candidate_group = (
-        f"PORT{tx_match.group(1)}_{int(tx_match.group(2))}_{int(rx_match.group(2))}"
-        if tx_match and rx_match and tx_match.group(1) == rx_match.group(1)
-        else None
-    )
-    use_remap = shared_with_log or (
-        candidate_group not in port_specific_groups.get(service.port, set())
-    )
-    port_group = "PORT_REMAP" if use_remap else candidate_group
-    out_ch = "OUTPUT_CHANNEL0" if shared_with_log else "OUTPUT_CHANNEL1"
-    in_ch = "INPUT_CHANNEL0" if shared_with_log else "INPUT_CHANNEL1"
-    content = board_file.read_text(encoding="utf-8")
-    begin = f"UART{service.port}_PLATFORM_DATA_BEGIN({name}_data)"
-    end = f"UART{service.port}_PLATFORM_DATA_END();"
-    start = content.find(begin)
-    finish = content.find(end, start) if start >= 0 else -1
-    if start < 0:
-        extra_channels = (
-            f"    .output_channel = {out_ch},\n"
-            f"    .input_channel = {in_ch},\n"
-            if use_remap
-            else ""
-        )
-        flags_line = "    .flags = UART_DEBUG,\n" if shared_with_log else "    .flags = 0,\n"
-        uart_block = (
-            f"UART{service.port}_PLATFORM_DATA_BEGIN({name}_data)\n"
-            "    .baudrate = 115200,\n"
-            f"    .port = {port_group},\n"
-            f"{extra_channels}"
-            f"    .tx_pin = {service.tx_pin},\n"
-            f"    .rx_pin = {service.rx_pin},\n"
-            "    .max_continue_recv_cnt = 1024,\n"
-            "    .idle_sys_clk_cnt = 500000,\n"
-            "    .clk_src = PLL_48M,\n"
-            f"{flags_line}"
-            f"UART{service.port}_PLATFORM_DATA_END();\n\n"
-        )
-        insertion = content.find("UART1_PLATFORM_DATA_BEGIN(uart1_data)")
-        if insertion < 0:
-            insertion = content.find("UART2_PLATFORM_DATA_BEGIN(uart2_data)")
-        if insertion < 0:
-            raise BuildError(f"Jieli board file has no UART insertion point: {board_file}")
-        content = content[:insertion] + uart_block + content[insertion:]
-    else:
-        if finish < 0:
-            raise BuildError(
-                f"Jieli board file has an incomplete UART{service.port} "
-                f"service block: {board_file}"
-            )
-        finish += len(end)
-        uart_block = content[start:finish]
-        replacements = [
-            (r"\.port\s*=\s*[^,]+,", f".port = {port_group},"),
-            (r"\.tx_pin\s*=\s*[^,]+,", f".tx_pin = {service.tx_pin},"),
-            (r"\.rx_pin\s*=\s*[^,]+,", f".rx_pin = {service.rx_pin},"),
-        ]
-        if not shared_with_log:
-            replacements.insert(0, (r"\.baudrate\s*=\s*\d+\s*,", ".baudrate = 115200,"))
-            replacements.append((r"\.flags\s*=\s*[^,]+,", ".flags = 0,"))
-        for pattern, replacement in replacements:
-            uart_block, count = re.subn(pattern, replacement, uart_block, count=1)
-            if count != 1:
-                raise BuildError(
-                    f"UART{service.port} service setting was not found in {board_file}"
-                )
-        if shared_with_log and ".input_channel" not in uart_block:
-            uart_block, count = re.subn(
-                r"(\.output_channel\s*=\s*[^,]+,)",
-                r"\1\n    .input_channel = INPUT_CHANNEL0,",
-                uart_block,
-                count=1,
-            )
-            if count != 1:
-                uart_block = uart_block.replace(
-                    f".tx_pin = {service.tx_pin},",
-                    f".input_channel = INPUT_CHANNEL0,\n    .tx_pin = {service.tx_pin},",
-                    1,
-                )
-        content = content[:start] + uart_block + content[finish:]
-
-    uart_registered = re.search(
-        r'\{\s*"' + name + r'"\s*,\s*&uart_dev_ops\s*,\s*\(void\s*\*\)\s*&'
-        + name + r'_data\s*\}',
-        content,
-    )
-    if not uart_registered:
-        device_table = "REGISTER_DEVICES(device_table) = {"
-        if device_table not in content:
-            raise BuildError(f"Jieli board file has no device table: {board_file}")
-        content = content.replace(
-            device_table,
-            device_table + f'\n    {{"{name}", &uart_dev_ops, (void *)&{name}_data }},',
-            1,
-        )
-
-    write_staged_text(board_file, content)
-
-def configure_full_stack_wifi(board_file: Path, reference_board_file: Optional[Path] = None) -> None:
-    """Add the chip-specific RF calibration required by the WiFi SDK libraries."""
-    if not board_file.is_file():
-        return
-
-    content = board_file.read_text(encoding="utf-8")
-    if "wifi_calibration_param wifi_calibration_param" in content:
-        return
-
-    marker = "/**************************  POWER config ****************************/"
-    calibration_block = None
-    if reference_board_file is not None and reference_board_file.is_file():
-        reference = reference_board_file.read_text(encoding="utf-8")
-        start = reference.find("const struct wifi_calibration_param wifi_calibration_param = {")
-        finish = reference.find("};", start) if start >= 0 else -1
-        if start >= 0 and finish >= 0:
-            calibration_block = reference[start : finish + 2]
-    if calibration_block is None:
-        calibration_block = (
-            "const struct wifi_calibration_param wifi_calibration_param = {\n"
-            "    .xosc_l = 0xb,\n"
-            "    .xosc_r = 0xb,\n"
-            "    .pa_trim_data = {1, 7, 4, 7, 11, 1, 7},\n"
-            "    .mcs_dgain = {45, 45, 45, 42, 60, 60, 75, 70,\n"
-            "                   62, 52, 50, 38, 62, 80, 70, 62,\n"
-            "                   50, 48, 40, 36},\n"
-            "};"
-        )
-    calibration = (
-        "#if defined CONFIG_BT_ENABLE || defined CONFIG_WIFI_ENABLE\n"
-        "#include \"wifi/wifi_connect.h\"\n"
-        f"{calibration_block}\n"
-        "#endif\n\n"
-    )
-    if marker in content:
-        content = content.replace(marker, calibration + marker, 1)
-    else:
-        board_init_marker = "void board_init("
-        if board_init_marker not in content:
-            raise BuildError(f"Jieli board file has no calibration insertion point: {board_file}")
-        content = content.replace(board_init_marker, calibration + board_init_marker, 1)
-    write_staged_text(board_file, content)
 
 def configure_full_stack_app_config(app_config_file: Path) -> None:
     """Enable the vendor Wi-Fi/BLE pieces used by the Tuya full-stack image."""
@@ -614,92 +205,61 @@ def configure_board_memory(
 _TUYA_FLASH_PARTITIONS = ("KV_KEY", "KV_DATA", "UF", "RCD", "USER0")
 
 
-def _c_defines(content: str) -> dict[str, str]:
-    """Map every ``#define NAME value`` in a C file to its raw value text."""
-    return {
-        match.group(1): match.group(2).strip()
-        for match in re.finditer(r"(?m)^[ \t]*#define[ \t]+(\w+)[ \t]+([^\r\n/]+?)[ \t]*$", content)
-    }
+def _flash_value(config_values, symbol: str) -> int:
+    key = "CONFIG_JIELI_" + symbol
+    raw = (config_values or {}).get(key)
+    try:
+        return int(str(raw), 0)
+    except ValueError as exc:
+        raise BuildError(f"Missing or invalid {key}: {raw!r}; re-run configure") from exc
 
 
-def _c_hex_literal(content: str, name: str, source: Path) -> int:
-    """Read a hex #define; resolves ``(OTHER + 0xoffset)`` against the same file.
-
-    The TuyaOpen flash map keeps every partition start relative to one base so
-    moving the span is a single-line change, which is what the A/B layout
-    needs. Only plain literals and a one-offset addition are accepted: an
-    expression the parser cannot evaluate must fail the build rather than
-    silently reserve the wrong span.
-    """
-    defines = _c_defines(content)
-    resolving: list[str] = []
-
-    def resolve(symbol: str) -> int:
-        if symbol in resolving:
-            raise BuildError(f"Circular flash-map define: {' -> '.join(resolving + [symbol])}")
-        raw = defines.get(symbol)
-        if raw is None:
-            raise BuildError(
-                f"Expected a hex-literal {symbol} in {source}; the vendor reserved area "
-                f"is derived from it"
-            )
-        match = re.fullmatch(r"(0x[0-9A-Fa-f]+)U?", raw)
-        if match is not None:
-            return int(match.group(1), 16)
-        match = re.fullmatch(r"\(\s*(\w+)\s*\+\s*(0x[0-9A-Fa-f]+)U?\s*\)", raw)
-        if match is None:
-            raise BuildError(
-                f"Expected a hex literal or '(BASE + 0xoffset)' for {symbol} in {source}, "
-                f"found: {raw}"
-            )
-        resolving.append(symbol)
-        value = resolve(match.group(1)) + int(match.group(2), 16)
-        resolving.pop()
-        return value
-
-    return resolve(name)
+def dual_bank_enabled(config_values) -> bool:
+    return str((config_values or {}).get("CONFIG_JIELI_BOARD_DUAL_BANK", "")).strip() in ("y", "true", "True")
 
 
-def tuya_flash_reserved_area(tkl_flash_c: Path) -> tuple[int, int]:
-    """Return the (start, length) span of the TuyaOpen flash partitions."""
-    if not tkl_flash_c.is_file():
-        raise BuildError(f"TuyaOpen flash map not found: {tkl_flash_c}")
+def flash_image_limit(config_values) -> int:
+    """Upper bound before vendor packaging, not a guarantee of physical fit."""
+    base = _flash_value(config_values, "TUYAOPEN_BASE")
+    banks = 2 if dual_bank_enabled(config_values) else 1
+    vm = _flash_value(config_values, "VM_KIB")
+    if vm != 32 and not (vm == 40 and banks == 2 and config_values.get("CONFIG_CHIP_CHOICE") == "wl83"):
+        raise BuildError(f"Unsupported CONFIG_JIELI_VM_KIB={vm} for this chip or bank layout")
+    available = base - vm * 1024
+    if banks == 2 and config_values.get("CONFIG_CHIP_CHOICE") == "wl83":
+        available -= 0x20000  # Two vendor boot areas before bank A.
+    if available < banks * 0x1000 or base % 0x1000:
+        raise BuildError("CONFIG_JIELI_TUYAOPEN_BASE must be 4 KiB aligned and leave application space after VM")
+    return available // banks
 
-    content = tkl_flash_c.read_text(encoding="utf-8")
-    spans = []
+
+def flash_layout(config_values, facts: BoardFacts) -> tuple[int, ...]:
+    """Validate all evaluated partition boundaries before testing the staging cache."""
+    flash = _flash_value(config_values, "BOARD_FLASH_MIB")
+    if (flash, _flash_value(config_values, "BOARD_SDRAM_MIB")) != (facts.memory.flash_mib, facts.memory.sdram_mib):
+        raise BuildError("Board memory differs from the evaluated config; re-run configure")
+    flash_image_limit(config_values)
+    base = _flash_value(config_values, "TUYAOPEN_BASE")
+    sizes = []
     for partition in _TUYA_FLASH_PARTITIONS:
-        start = _c_hex_literal(content, f"JIELI_{partition}_START", tkl_flash_c)
-        size = _c_hex_literal(content, f"JIELI_{partition}_SIZE", tkl_flash_c)
-        if size == 0:
-            raise BuildError(f"Zero-sized TuyaOpen flash partition: JIELI_{partition}_SIZE")
-        spans.append((start, start + size))
+        symbol = f"{partition}_SIZE"
+        size = _flash_value(config_values, symbol)
+        if size <= 0 or size % 0x1000:
+            raise BuildError(f"CONFIG_JIELI_{symbol} must be positive and 4 KiB aligned")
+        sizes.append(size)
 
-    start = min(span[0] for span in spans)
-    end = max(span[1] for span in spans)
-    if start % 0x1000 or (end - start) % 0x1000:
-        raise BuildError("TuyaOpen flash partitions must be 4 KiB aligned")
-    return start, end - start
+    # Both vendor rules allocate AUTO BTIF and USER, one sector each.
+    if base + sum(sizes) + 0x2000 > flash * 1024 * 1024:
+        raise BuildError(f"TuyaOpen partitions plus BTIF/USER exceed {flash} MiB flash on {facts.board}")
+    return (base, *sizes)
 
 
-def configure_flash_reserved_area(
-    rule_file: Path, tkl_flash_c: Path, facts: BoardFacts
-) -> None:
-    """Reserve the TuyaOpen partition span in the vendor flash map.
-
-    ``_OPT=1`` tells the downloader not to touch the area, so the KV
-    credentials and the UF/RCD partitions survive a USB download. The address
-    is read from tkl_flash.c, the map the runtime actually uses.
-    """
+def configure_flash_reserved_area(rule_file: Path, layout: tuple[int, ...], vm_kib: int = 32) -> None:
+    """Use the exact layout that participated in the staging key."""
     if not rule_file.is_file():
         raise BuildError(f"Vendor flash rule not found: {rule_file}")
-
-    start, length = tuya_flash_reserved_area(tkl_flash_c)
-    flash_size = facts.memory.flash_mib * 1024 * 1024
-    if start + length > flash_size:
-        raise BuildError(
-            f"TuyaOpen flash area 0x{start:06X}+0x{length:06X} exceeds the "
-            f"{facts.board} {facts.memory.flash_mib} MiB flash"
-        )
+    start, *sizes = layout
+    length = sum(sizes)
 
     block = (
         "// TUYAOPEN_RESERVED_AREA_BEGIN\n"
@@ -709,230 +269,63 @@ def configure_flash_reserved_area(
         "// TUYAOPEN_RESERVED_AREA_END\n"
     )
     content = rule_file.read_text(encoding="utf-8")
-    content, count = re.subn(
-        r"(?ms)^[ \t]*// TUYAOPEN_RESERVED_AREA_BEGIN.*?// TUYAOPEN_RESERVED_AREA_END\r?\n?",
-        block,
-        content,
-    )
-    if count == 0:
-        anchor = "BTIF_ADR=AUTO;"
-        if anchor not in content:
-            raise BuildError(f"Vendor flash rule has no {anchor}: {rule_file}")
-        content = content.replace(anchor, block + "\n" + anchor, 1)
-    elif count != 1:
-        raise BuildError(
-            f"Expected at most one TUYAOPEN_RESERVED_AREA block in {rule_file}, found {count}"
-        )
+    if vm_kib not in (32, 40):
+        raise BuildError(f"Unsupported VM size: {vm_kib}")
+    if content.count("VM_LEN=") != 1:
+        raise BuildError(f"Ambiguous or missing VM_LEN in {rule_file}")
+    expected = f"VM_LEN={vm_kib}K;"
+    if expected not in content:
+        previous = "VM_LEN=32K;" if vm_kib == 40 else "VM_LEN=40K;"
+        content = _replace_once(content, rule_file, previous, expected)
+    anchor = "BTIF_ADR=AUTO;"
+    begin = "// TUYAOPEN_RESERVED_AREA_BEGIN"
+    end = "// TUYAOPEN_RESERVED_AREA_END"
+    if begin in content or end in content:
+        if content.count(begin) != 1 or content.count(end) != 1 or content.index(begin) >= content.index(end):
+            raise BuildError(f"Invalid TuyaOpen reserved area markers in {rule_file}")
+        content = content[:content.index(begin)] + content[content.index(end) + len(end):].lstrip("\n")
+    if "TUYAOPEN_" in content:
+        raise BuildError(f"Unexpected TuyaOpen flash settings in {rule_file}")
+    content = _replace_once(content, rule_file, anchor, block + "\n" + anchor)
     write_staged_text(rule_file, content)
 
 
-def configure_peripheral_header(board_file: Path, config_values) -> Path:
-    """Stage the board's peripheral pin facts as a header next to board.c.
-
-    The adapter sources are compiled with this header force-included, so a pin
-    a board declares in Kconfig reaches the platform data without a second copy
-    in C. Symbols the board does not declare stay undefined, which lets the
-    adapter keep its own fallback, and the header is written either way so the
-    build's -include never points at a missing file.
-    """
-    pins = (
-        ("CONFIG_JIELI_BOARD_SPI0_CLK_PIN", "TUYA_BOARD_SPI0_CLK_PIN"),
-        ("CONFIG_JIELI_BOARD_SPI0_DO_PIN", "TUYA_BOARD_SPI0_DO_PIN"),
-        ("CONFIG_JIELI_BOARD_SPI0_DI_PIN", "TUYA_BOARD_SPI0_DI_PIN"),
-        ("CONFIG_JIELI_BOARD_SPI1_CLK_PIN", "TUYA_BOARD_SPI1_CLK_PIN"),
-        ("CONFIG_JIELI_BOARD_SPI1_DO_PIN", "TUYA_BOARD_SPI1_DO_PIN"),
-        ("CONFIG_JIELI_BOARD_SPI1_DI_PIN", "TUYA_BOARD_SPI1_DI_PIN"),
-        ("CONFIG_JIELI_BOARD_SPI2_CLK_PIN", "TUYA_BOARD_SPI2_CLK_PIN"),
-        ("CONFIG_JIELI_BOARD_SPI2_DO_PIN", "TUYA_BOARD_SPI2_DO_PIN"),
-        ("CONFIG_JIELI_BOARD_SPI2_DI_PIN", "TUYA_BOARD_SPI2_DI_PIN"),
-        ("CONFIG_JIELI_BOARD_UART1_TX_PIN", "TUYA_BOARD_UART1_TX_PIN"),
-        ("CONFIG_JIELI_BOARD_UART1_RX_PIN", "TUYA_BOARD_UART1_RX_PIN"),
-        ("CONFIG_JIELI_BOARD_PWM0_H_PIN", "TUYA_BOARD_PWM0_H_PIN"),
-        ("CONFIG_JIELI_BOARD_PWM0_L_PIN", "TUYA_BOARD_PWM0_L_PIN"),
-        ("CONFIG_JIELI_BOARD_PWM1_H_PIN", "TUYA_BOARD_PWM1_H_PIN"),
-        ("CONFIG_JIELI_BOARD_PWM1_L_PIN", "TUYA_BOARD_PWM1_L_PIN"),
-        ("CONFIG_JIELI_BOARD_PWM2_H_PIN", "TUYA_BOARD_PWM2_H_PIN"),
-        ("CONFIG_JIELI_BOARD_PWM2_L_PIN", "TUYA_BOARD_PWM2_L_PIN"),
-        ("CONFIG_JIELI_BOARD_PWM3_H_PIN", "TUYA_BOARD_PWM3_H_PIN"),
-        ("CONFIG_JIELI_BOARD_PWM3_L_PIN", "TUYA_BOARD_PWM3_L_PIN"),
-        ("CONFIG_JIELI_BOARD_PWM0_PIN", "TUYA_BOARD_PWM0_PIN"),
-        ("CONFIG_JIELI_BOARD_IIC0_SCL_PIN", "TUYA_BOARD_IIC0_SCL_PIN"),
-        ("CONFIG_JIELI_BOARD_IIC0_SDA_PIN", "TUYA_BOARD_IIC0_SDA_PIN"),
-        ("CONFIG_JIELI_BOARD_IIC1_SCL_PIN", "TUYA_BOARD_IIC1_SCL_PIN"),
-        ("CONFIG_JIELI_BOARD_IIC1_SDA_PIN", "TUYA_BOARD_IIC1_SDA_PIN"),
-        ("CONFIG_JIELI_BOARD_IIC2_SCL_PIN", "TUYA_BOARD_IIC2_SCL_PIN"),
-        ("CONFIG_JIELI_BOARD_IIC2_SDA_PIN", "TUYA_BOARD_IIC2_SDA_PIN"),
-    )
-    defines = []
-    for symbol, macro in pins:
-        raw = None if config_values is None else config_values.get(symbol)
-        if raw is None:
-            continue
-        text = str(raw).strip()
-        if not text:
-            continue
-        try:
-            value = int(text, 0)
-        except ValueError:
-            raise BuildError(f"{symbol} must be an integer pin number, got {raw!r}")
-        if value < 0:
-            raise BuildError(f"{symbol} must not be negative, got {value}")
-        defines.append(f"#define {macro} {value}")
-
-    if config_values is not None:
-        if str(config_values.get("CONFIG_JIELI_BOARD_UART1_ENABLE", "")).strip() == "y":
-            defines.append("#define TUYA_BOARD_UART1_ENABLE 1")
-        if str(config_values.get("CONFIG_JIELI_BOARD_HAS_SERVICE_UART", "")).strip() == "y":
-            svc_port = str(config_values.get("CONFIG_JIELI_BOARD_SERVICE_UART_PORT", "")).strip()
-            if svc_port:
-                defines.append(f"#define TUYA_BOARD_SERVICE_UART_PORT {int(svc_port, 0)}")
-
-    lines = [
-        "/* Generated by the JIELI platform from the board Kconfig. */",
-        "#ifndef TUYA_BOARD_PERIPH_CONFIG_H",
-        "#define TUYA_BOARD_PERIPH_CONFIG_H",
-        "",
-    ]
-    lines.extend(defines)
-    if defines:
-        lines.append("")
-    lines.append("#endif")
-    lines.append("")
-
-    header = board_file.parent / "tuya_board_periph_config.h"
-    write_staged_text(header, "\n".join(lines))
-    return header
+def _replace_once(content: str, path: Path, anchor: str, replacement: str) -> str:
+    count = content.count(anchor)
+    if count != 1:
+        raise BuildError(f"{path}: expected one {anchor.splitlines()[0]!r}, found {count}")
+    return content.replace(anchor, replacement, 1)
 
 
-def configure_audio_board(board_file: Path, audio_config_header: Path, board: "AudioProfile") -> None:
-    """Patch the staged board file with the profile's audio device and init.
-
-    Registers the audio device the vendor runtime opens, injects the board's
-    DAC/ADC platform structs, and sequences the PA-mute/VCM bring-up. Also
-    stages the TuyaOpen board's audio_config.h next to board.c as
-    tuya_board_audio_config.h. Idempotent: the
-    TUYAOPEN_JIELI_AUDIO_BOARD_CONFIG sentinel short-circuits to include and
-    header repair only, so staging trees survive between builds.
-    """
-    if not board_file.is_file():
-        raise BuildError(f"Jieli board file is missing for audio staging: {board_file}")
-    if not audio_config_header.is_file():
-        raise BuildError(f"Jieli audio board profile is missing: {audio_config_header}")
-
-    content = board_file.read_text(encoding="utf-8")
-    board_audio_include = '#include "tuya_board_audio_config.h"'
-    staged_header = board_file.parent / "tuya_board_audio_config.h"
-    sentinel = "/* TUYAOPEN_JIELI_AUDIO_BOARD_CONFIG */"
-    if sentinel in content:
-        if board_audio_include not in content:
-            sdk_audio_include = '#include "audio_config.h"'
-            if sdk_audio_include not in content:
-                raise BuildError(f"Jieli audio board file has no board audio config include: {board_file}")
-            content = content.replace(sdk_audio_include, board_audio_include, 1)
-        if '#include "server/audio_dev.h"' not in content:
-            content = content.replace(
-                board_audio_include,
-                board_audio_include + '\n#include "server/audio_dev.h"',
-                1,
-            )
-        write_staged_text(board_file, content)
-        write_staged_bytes(staged_header, audio_config_header.read_bytes())
-        return
-
-    include_marker = '#include "asm/includes.h"'
-    if include_marker not in content:
-        raise BuildError(f"Jieli board file has no audio include insertion point: {board_file}")
-    content = content.replace(
-        include_marker,
-        include_marker + '\n' + board_audio_include + '\n#include "server/audio_dev.h"',
-        1,
-    )
-
-    table_marker = "REGISTER_DEVICES(device_table) = {"
-    table_start = content.find(table_marker)
-    if table_start < 0:
-        raise BuildError(f"Jieli board file has no device table: {board_file}")
-    if re.search(r'\{\s*"audio"\s*,\s*&audio_dev_ops', content):
-        raise BuildError(f"Jieli board file already registers an audio device: {board_file}")
-
-    early_marker = re.search(r"void\s+board_early_init\s*\([^)]*\)\s*\{", content)
-    if early_marker is None:
-        raise BuildError(f"Jieli board file has no board_early_init function: {board_file}")
-    devices_marker = content.find("devices_init();", early_marker.end())
-    if devices_marker < 0:
-        raise BuildError(f"Jieli board early init has no devices_init call: {board_file}")
-    devices_finish = devices_marker + len("devices_init();")
-    content = (
-        content[:devices_marker]
-        + board.board_early_init_pre
-        + content[devices_marker:devices_finish]
-        + board.board_early_init_post
-        + content[devices_finish:]
-    )
-    init_marker = re.search(
-        r"void\s+board_init\s*\([^)]*\)\s*\{", _mask_c_noncode(content)
-    )
-    if init_marker is None:
-        raise BuildError(f"Jieli board file has no board_init function: {board_file}")
-    existing_adc_calls = _board_init_adc_call_count(content)
-    if existing_adc_calls > 1:
-        raise BuildError(
-            f"Jieli board_init already contains {existing_adc_calls} adc_init() calls: {board_file}"
-        )
-    profile_init = board.board_init
-    profile_adc_calls = len(_ADC_INIT_CALL.findall(profile_init))
-    if existing_adc_calls:
-        # Do not infer effective macros from app_config.h text: nested guards,
-        # included headers, and build flags determine the actual preprocessing.
-        # Preserve unconditional calls; safely hoist only a simple direct guard.
-        try:
-            content = _make_adc_call_unconditional(content)
-        except BuildError as error:
-            raise BuildError(f"Cannot guarantee board ADC initialization in {board_file}: {error}") from error
-    if existing_adc_calls and profile_adc_calls:
-        # Do not reinitialize the shared SDK ADC queue if this board already
-        # performs startup initialization (WL83's demo board does).
-        profile_init = _ADC_INIT_CALL.sub("", profile_init)
-    elif not existing_adc_calls and not profile_adc_calls:
-        # The TKL ADC registers channels on the SDK's global queue. Ensure it
-        # exists even on a board whose profile has no ADC-specific init code.
-        profile_init = "\n    adc_init();\n" + profile_init
-    if profile_adc_calls > 1:
-        raise BuildError("Jieli audio board profile contains multiple adc_init() calls")
-    if profile_init:
-        content = content[:init_marker.end()] + profile_init + content[init_marker.end():]
-
-    content = content[:table_start] + board.board_declarations + "\n" + content[table_start:]
-    table_start = content.find(table_marker)
-    table_open = content.find("{", table_start + len(table_marker) - 1)
-    if table_open < 0:
-        raise BuildError(f"Jieli device table has no opening brace: {board_file}")
-    if board.registers_audio_device:
-        content = content[: table_open + 1] + (
-            '\n    {"audio", &audio_dev_ops, (void *)&tuya_audio_data },'
-        ) + content[table_open + 1 :]
-    write_staged_text(board_file, content)
-    write_staged_bytes(staged_header, audio_config_header.read_bytes())
-
-
-def configure_full_stack_board(board_file: Path, reference_board_file: Optional[Path] = None) -> None:
-    """Apply the vendor board initialization needed before Tuya starts networking."""
-    configure_full_stack_wifi(board_file, reference_board_file)
-    content = board_file.read_text(encoding="utf-8")
-    if "cfg_file_parse();" in content:
-        return
-
-    marker = "void board_init()\n{\n\tboard_power_init();"
-    if marker in content:
-        replacement = marker + "\n#ifdef CONFIG_BT_ENABLE\n    void cfg_file_parse(void);\n    cfg_file_parse();\n#endif"
-        content = content.replace(marker, replacement, 1)
-    else:
-        board_init_marker = "void board_init(void)\n{"
-        if board_init_marker not in content:
-            raise BuildError(f"Jieli board file has no board_init function: {board_file}")
-        replacement = board_init_marker + "\n#ifdef CONFIG_BT_ENABLE\n    void cfg_file_parse(void);\n    cfg_file_parse();\n#endif"
-        content = content.replace(board_init_marker, replacement, 1)
-    write_staged_text(board_file, content)
+def configure_board_startup(board_file: Path, audio_config: Optional[Path], chip: str, uart2_enabled: bool) -> None:
+    """Patch only the known demo_hello startup anchors, after SDK identity checks."""
+    text = board_file.read_text(encoding="utf-8")
+    include = '#include "jieli_board_init.h"'
+    table = "REGISTER_DEVICES(device_table) = {"
+    registration = '\n#include "jieli_devices.inc"'
+    if include not in text:
+        if text.count("adc_init();") != int(chip == "wl83"):
+            raise BuildError(f"{board_file}: unexpected ADC initialization")
+        if chip == "wl82":
+            if uart2_enabled:
+                # WL82 registers the debug UART even when UART2 is assigned to TKL.
+                row = '\t{"uart2", &uart_dev_ops, (void *)&uart2_data },\n'
+                text = _replace_once(text, board_file, row, "")
+            text = _replace_once(text, board_file, "\tboard_power_init();",
+                                 "    adc_init();\n    board_power_init();\n    jieli_board_startup();")
+        elif chip == "wl83":
+            # The vendor ADC queue is needed even with ADKEY and RTC disabled.
+            guard = "#if TCFG_ADKEY_ENABLE || TCFG_RTC_ENABLE\n    adc_init();\n#endif"
+            text = _replace_once(text, board_file, guard, "    jieli_board_startup();\n    adc_init();")
+        else:
+            raise BuildError(f"Unsupported board startup profile: {chip}")
+        text = _replace_once(text, board_file, table, include + "\n" + table + registration)
+        text = _replace_once(text, board_file, "devices_init();", "jieli_devices_init();")
+        write_staged_text(board_file, text)
+    elif any(text.count(token) != 1 for token in (include, registration, "jieli_devices_init();", "jieli_board_startup();", "adc_init();")):
+        raise BuildError(f"{board_file}: inconsistent TuyaOpen startup hooks")
+    if audio_config is not None:
+        write_staged_bytes(board_file.with_name("tuya_board_audio_config.h"), audio_config.read_bytes())
 
 
 # The vendor SDK already implements the download-mode entry point: msd_upgrade.c
@@ -1281,9 +674,7 @@ def configure_dual_bank_app_config(app_config_file: Path, config_values) -> None
     ``support_dual_bank_update_en``, which is what ota_impl.h's
     dual_bank_passive_update_* path and the uboot bank switch key off.
     """
-    if config_values is None:
-        return
-    if str(config_values.get("CONFIG_JIELI_BOARD_DUAL_BANK", "")).strip() not in ("y", "true", "True"):
+    if not dual_bank_enabled(config_values):
         return
     # The vendor profile defines both together: a dual-bank image needs the
     # duplicated uboot, or the boot side cannot switch between banks. Both are
@@ -1354,47 +745,6 @@ def configure_usb_download_board_header(
     _insert_before_final_endif(board_header, block)
 
 
-def configure_usb_download_board(board_file: Path, usb_ports: str = "0x03") -> None:
-    """Register the OTG device so the USB slave stack is started and serviced.
-
-    The OTG driver raises DEVICE_EVENT_FROM_OTG on cable events; the Tuya adapter
-    hook routes those to pc_device_event_handler(), which calls usb_start() and keeps
-    the usb_msd0 worker alive for as long as the app runs.
-    """
-    if not board_file.is_file():
-        return
-
-    content = board_file.read_text(encoding="utf-8")
-    if USB_DOWNLOAD_MARKER in content:
-        return
-
-    device_table = "REGISTER_DEVICES(device_table) = {"
-    if device_table not in content:
-        raise BuildError(f"Jieli board file has no device table: {board_file}")
-
-    platform_data = (
-        f"{USB_DOWNLOAD_MARKER}\n"
-        '#include "otg.h"\n'
-        "\n"
-        "static const struct otg_dev_data otg_data = {\n"
-        f"    .usb_dev_en = {usb_ports},\n"
-        "    .slave_online_cnt = 10,\n"
-        "    .slave_offline_cnt = 10,\n"
-        "    .host_online_cnt = 10,\n"
-        "    .host_offline_cnt = 10,\n"
-        "    .detect_mode = OTG_SLAVE_MODE | OTG_CHARGE_MODE,\n"
-        "    .detect_time_interval = 50,\n"
-        "};\n\n"
-    )
-    content = content.replace(device_table, platform_data + device_table, 1)
-    content = content.replace(
-        device_table,
-        device_table + '\n    { "otg", &usb_dev_ops, (void *)&otg_data},',
-        1,
-    )
-    write_staged_text(board_file, content)
-
-
 # The vendor LCD driver has no compile-time default of its own: the panel is
 # selected by the board profile, and the whole block sits behind CONFIG_UI_ENABLE
 # in the vendor's own board headers. TuyaOpen's staged app is demo_hello, whose
@@ -1402,31 +752,27 @@ def configure_usb_download_board(board_file: Path, usb_ports: str = "0x03") -> N
 LCD_MARKER = "/* TuyaOpen Jieli MIPI-DSI panel configuration. */"
 
 
-def configure_lcd_app_config(app_config_file: Path) -> None:
-    """Bring up the video subsystem the panel path depends on.
-
-    CONFIG_UI_ENABLE is not a UI feature switch here: cpu/wl83/setup.c gates
-    video_clock_early_init(TCFG_VIDEO_CLK) / video_eva_xbus_init() /
-    jlgpu_clock_early_init(TCFG_GPU_CLK) on it, and the DSI/DPI/DMM/DMA2D blocks
-    the panel resolves into need those clock domains powered. Without them the
-    first video register access faults with "sfr_video_inv" and the board resets
-    in a loop.
-
-    This goes into app_config.h rather than the board header because setup.c is a
-    CPU-level file that includes app_config.h directly; reaching it through
-    board_config.h -> board_demo.h depends on include precedence that is not
-    guaranteed for every translation unit.
-
-    The clock values match the vendor demo_ui profile.
-    """
-    block = (
-        f"{LCD_MARKER}\n"
-        "#define CONFIG_UI_ENABLE                    1\n"
-        "#define CONFIG_VIDEO_ENABLE                 1\n"
-        "#define TCFG_VIDEO_CLK                      TCFG_SYS_CLK\n"
-        "#define TCFG_GPU_CLK                        TCFG_SYS_CLK\n\n"
-    )
-    _insert_before_final_endif(app_config_file, block, LCD_MARKER)
+def configure_wl83_video(app_config: Path, board_header: Path, display: bool, camera: Optional[str]) -> None:
+    """Set shared clocks once. LCD and capture have independent requirements."""
+    if not display and camera is None:
+        return
+    lines = [LCD_MARKER, "#define CONFIG_VIDEO_ENABLE 1", "#define TCFG_VIDEO_CLK TCFG_SYS_CLK",
+             "#define TCFG_GPU_CLK TCFG_SYS_CLK"]
+    if display:
+        lines.append("#define CONFIG_UI_ENABLE 1")
+    block = [CAMERA_MARKER]
+    if camera:
+        if camera not in ("wl83_csi2", "wl83_dvp0"):
+            raise BuildError(f"Invalid WL83 camera route: {camera}")
+        dvp = camera == "wl83_dvp0"
+        if dvp:
+            lines.extend(("#define CONFIG_VIDEO_IMAGE_W 640", "#define CONFIG_VIDEO_IMAGE_H 480"))
+        block += ["#define CONFIG_VIDEO0_ENABLE 1",
+                 f"#define TCFG_VIDEO0_INTERFACE {0 if dvp else 2}",
+                 f"#define JIELI_NATIVE_{'DVP0' if dvp else 'CSI2'} 1"]
+    block.append('#include "jieli_media.h"')
+    _insert_before_final_endif(board_header, "\n".join(block + [""]), CAMERA_MARKER)
+    _insert_before_final_endif(app_config, "\n".join(lines + [""]), LCD_MARKER)
 
 
 def configure_lcd_board_header(board_header: Path, facts: BoardFacts) -> None:
@@ -1449,12 +795,12 @@ def configure_lcd_board_header(board_header: Path, facts: BoardFacts) -> None:
     block = (
         f"{LCD_MARKER}\n"
         "#define TCFG_LCD_ENABLE                     1\n"
-        f"#define {display.panel_macro}    1\n"
+        "#define JIELI_NATIVE_LCD 1\n"
         "#define TCFG_LCD_INPUT_FORMAT               LCD_IN_RGB565\n"
         f'#define TCFG_LCD_DEVICE_NAME                "{display.device_name}"\n'
         "#define TCFG_LCD_BL_VALUE                   1\n"
-        f"#define TCFG_LCD_RESET_IO                   {display.reset_io}\n"
-        f"#define TCFG_LCD_BL_IO                      {display.backlight_io}\n"
+        f"#define TCFG_LCD_RESET_IO                   {display.reset_pin}\n"
+        f"#define TCFG_LCD_BL_IO                      {display.backlight_pin}\n"
         "#define TCFG_LCD_RS_IO                      -1\n"
         "#define TCFG_LCD_CS_IO                      -1\n"
         "#define TCFG_LCD_TE_ENABLE                  0\n"
@@ -1481,146 +827,44 @@ def configure_lcd_board_header(board_header: Path, facts: BoardFacts) -> None:
     _insert_before_final_endif(board_header, block, LCD_MARKER)
 
 
-def configure_lcd_board(board_file: Path) -> None:
-    """Give the vendor LCD device a board config to match against.
-
-    lcd_driver.c receives this through dev_open("lcd", &lcd_data); without it the
-    panel lookup has nothing to compare the device name to. The shape mirrors the
-    vendor's own demo_ui board (board_develop.c:320-358).
-    """
-    content = board_file.read_text(encoding="utf-8")
-    if LCD_MARKER in content:
-        return
-    # The staged demo_hello board.c opens with app_config.h; board_config.h is
-    # reached through it, not included directly.
-    anchor = '#include "app_config.h"'
-    if anchor not in content:
-        raise BuildError(f"Jieli board file has no app_config.h include: {board_file}")
-    block = (
-        f"\n{LCD_MARKER}\n"
-        "#if TCFG_LCD_ENABLE\n"
-        '#include "lcd_driver.h"\n'
-        # .te_mode.edge is an EDGE_* value, which lives in asm/exti.h; the
-        # vendor's demo_ui board includes it alongside lcd_driver.h.
-        '#include "asm/exti.h"\n'
-        "LCD_PLATFORM_DATA_BEGIN(lcd_bd_cfg)\n"
-        "    .lcd_name               = TCFG_LCD_DEVICE_NAME,\n"
-        "    .lcd_io                 = {\n"
-        "        .backlight          = TCFG_LCD_BL_IO,\n"
-        "        .backlight_value    = TCFG_LCD_BL_VALUE,\n"
-        "        .lcd_reset          = TCFG_LCD_RESET_IO,\n"
-        "        .lcd_cs             = TCFG_LCD_CS_IO,\n"
-        "        .lcd_rs             = TCFG_LCD_RS_IO,\n"
-        "    },\n"
-        "    .te_mode                = {\n"
-        "        .te_mode_en         = TCFG_LCD_TE_ENABLE,\n"
-        "        .gpio               = TCFG_LCD_TE_IO,\n"
-        "        .edge               = EDGE_NEGATIVE,\n"
-        "    },\n"
-        "    .spi_lcd_interface      = TCFG_LCD_SPI_INTERFACE,\n"
-        "LCD_PLATFORM_DATA_END()\n\n"
-        "static const struct lcd_platform_data lcd_data = {\n"
-        "    .cfg_num    = ARRAY_SIZE(lcd_bd_cfg),\n"
-        "    .config_ptr = lcd_bd_cfg,\n"
-        "};\n"
-        "#endif\n"
-    )
-    content = content.replace(anchor, anchor + "\n" + block, 1)
-
-    # Registering the device is separate from supplying its platform data: the
-    # vendor driver is reached through dev_open("lcd"), which walks the device
-    # table. Without this entry the open returns NULL and the panel is never
-    # initialised - the failure is silent at the driver level and only shows up
-    # as a failed tkl_disp_init() on the Tuya side.
-    #
-    # The demo_ui profile also lists "fb0"/"fb1"/"fb2"/"fb_out" here. Those come
-    # from fb_component, which the TuyaOpen image does not stage, so only the
-    # panel device is registered.
-    device_table = "REGISTER_DEVICES(device_table) = {"
-    if device_table not in content:
-        raise BuildError(f"Jieli board file has no device table: {board_file}")
-    lcd_entry = (
-        "#if TCFG_LCD_ENABLE\n"
-        '    { "lcd", &lcd_dev_ops, (void *)&lcd_data },\n'
-        "#endif\n"
-    )
-    content = content.replace(device_table, device_table + "\n" + lcd_entry, 1)
-    write_staged_text(board_file, content)
-
-
-# The AC79 DevKit has two camera connectors that share pins (PA2/PA3/PA4 and
-# PH0-PH3), so the board Kconfig choice selects exactly one path: video0 (24-pin
-# DVP on J1) or spi2 (12-pin SPI on J4, sensor configured by the TDD over IIC1).
 CAMERA_MARKER = "/* TuyaOpen Jieli camera configuration. */"
 
 
 def camera_path(config_values) -> Optional[str]:
     """Return "dvp", "spi", "wl83_csi2", "wl83_dvp0" or None from the evaluated board config."""
     values = config_values or {}
-    csi2 = str(values.get("CONFIG_ENABLE_BOARD_CAMERA_CSI2", "")).strip() in ("y", "true", "True")
-    dvp0 = str(values.get("CONFIG_ENABLE_BOARD_CAMERA_DVP0", "")).strip() in ("y", "true", "True")
-    if csi2 and dvp0:
-        raise BuildError("CONFIG_ENABLE_BOARD_CAMERA_CSI2 and CONFIG_ENABLE_BOARD_CAMERA_DVP0 cannot both be enabled")
-    if csi2:
-        return "wl83_csi2"
-    if dvp0:
-        return "wl83_dvp0"
-    if str(values.get("CONFIG_JIELI_BOARD_CAMERA_GC2145", "")).strip() in ("y", "true", "True"):
-        return "dvp"
-    if str(values.get("CONFIG_JIELI_BOARD_CAMERA_GC0310", "")).strip() in ("y", "true", "True"):
-        return "spi"
-    return None
+    routes = {"CONFIG_ENABLE_BOARD_CAMERA_CSI2": "wl83_csi2", "CONFIG_ENABLE_BOARD_CAMERA_DVP0": "wl83_dvp0",
+              "CONFIG_JIELI_BOARD_CAMERA_DVP": "dvp", "CONFIG_JIELI_BOARD_CAMERA_SPI": "spi"}
+    selected = [route for key, route in routes.items() if str(values.get(key, "")).strip() in ("y", "true", "True")]
+    if len(selected) > 1:
+        raise BuildError(f"Conflicting camera interfaces: {selected}")
+    return selected[0] if selected else None
 
 
-def camera_spi_attr(config_values) -> str:
-    """Return the vendor SPI2 attribute expression for the SPI camera.
-
-    Slave, CLK low / update low / sample high -- the value the vendor's own
-    DevKitBoard demo uses. The board no longer exposes this as a choice: the
-    other combinations existed for modules this board does not carry.
-    """
-    return "(SPI_MODE_SLAVE | SPI_SCLK_L_UPL_SMPH | SPI_UNIDIR_MODE)"
-
-
-def configure_camera_app_config(app_config_file: Path, path: str, config_values) -> None:
-    """Stage the vendor video macros the selected camera path needs.
-
-    CONFIG_VIDEO_ENABLE gates the sensor driver bodies and the CAMERA image
-    size macros. The SPI path additionally needs VIDEO1 (the sensor device) and
-    the SPI/BT656 receive mode the J4 wiring uses: two data lines on
-    PA2/PA3/PA4, which only the software SPI receive path handles (the
-    hardware BT656 receiver is wired to PC8/PH4 on this chip).
-    """
-    if path in ("wl83_csi2", "wl83_dvp0"):
-        if "TCFG_VIDEO_CLK" in app_config_file.read_text(encoding="utf-8"):
-            return
-        extra = ""
-        if path == "wl83_dvp0":
-            extra = (
-                "#define CONFIG_VIDEO_IMAGE_W                640\n"
-                "#define CONFIG_VIDEO_IMAGE_H                480\n"
-            )
-        block = (
-            f"{CAMERA_MARKER}\n"
-            "#define CONFIG_VIDEO_ENABLE                 1\n"
-            "#define TCFG_VIDEO_CLK                      TCFG_SYS_CLK\n"
-            "#define TCFG_GPU_CLK                        TCFG_SYS_CLK\n"
-            f"{extra}\n"
-        )
-        _insert_before_final_endif(app_config_file, block, CAMERA_MARKER)
-        return
-
+def configure_wl82_camera(app_config_file: Path, path: str, config_values) -> None:
+    """Apply the WL82 capture mode. The board owns its wiring."""
+    if path not in ("dvp", "spi"):
+        raise BuildError(f"Invalid WL82 camera route: {path}")
     values = config_values or {}
-    default_w, default_h = (640, 480) if path == "dvp" else (320, 240)
-    width = int(values.get("CONFIG_JIELI_BOARD_CAMERA_WIDTH", default_w))
-    height = int(values.get("CONFIG_JIELI_BOARD_CAMERA_HEIGHT", default_h))
+    required = ["CAMERA_WIDTH", "CAMERA_HEIGHT", "CAMERA_FPS"]
+    if path == "spi":
+        required.extend(("IIC1_SCL_PIN", "IIC1_SDA_PIN"))
+    for key in required:
+        if not str(values.get("CONFIG_JIELI_BOARD_" + key, "")).isdigit():
+            raise BuildError(f"Missing or invalid CONFIG_JIELI_BOARD_{key}")
+    width = int(values["CONFIG_JIELI_BOARD_CAMERA_WIDTH"])
+    height = int(values["CONFIG_JIELI_BOARD_CAMERA_HEIGHT"])
 
     lines = [
         f"{CAMERA_MARKER}",
+        f"#define JIELI_BOARD_CAMERA_{path.upper()} 1",
         "#define CONFIG_VIDEO_ENABLE                 1",
         f"#define CONFIG_VIDEO_IMAGE_W                {width}",
         f"#define CONFIG_VIDEO_IMAGE_H                {height}",
-        "#define CONFIG_CAMERA_H_V_EXCHANGE          1",
+        '#include "jieli_media.h"',
+        "#if JIELI_BOARD_CAMERA_HV_SYNC_SWAP",
+        "#define CONFIG_CAMERA_H_V_EXCHANGE 1",
+        "#endif",
     ]
     if path == "spi":
         lines.extend([
@@ -1630,228 +874,12 @@ def configure_camera_app_config(app_config_file: Path, path: str, config_values)
             "#define CONFIG_SPI_VIDEO_ENABLE             1",
             "#define CONFIG_SPI_VIDEO_USE_ISC1_RECV      0",
             "#define CONFIG_SPI_ONE_LINE_ENABLE          0",
-            f"#define TCFG_SPI_ATTR                       {camera_spi_attr(values)}",
-            "#define TCFG_VIDEO1_CAMERA_XCLOCK           IO_PORTH_02",
-            "#define TCFG_VIDEO1_CAMERA_RESET            IO_PORTH_03",
-            "#define TCFG_VIDEO1_CAMERA_PWDN             -1",
-            "#define TCFG_IIC1_CLK                       IO_PORTH_00",
-            "#define TCFG_IIC1_DAT                       IO_PORTH_01",
+            "#define TCFG_SPI_ATTR                       (SPI_MODE_SLAVE | SPI_SCLK_L_UPL_SMPH | SPI_UNIDIR_MODE)",
+            "#define TCFG_VIDEO1_CAMERA_XCLOCK JIELI_CAMERA_XCLK",
+            "#define TCFG_VIDEO1_CAMERA_RESET JIELI_CAMERA_RESET",
+            "#define TCFG_VIDEO1_CAMERA_PWDN -1",
+            f"#define TCFG_IIC1_CLK {int(values['CONFIG_JIELI_BOARD_IIC1_SCL_PIN'])}",
+            f"#define TCFG_IIC1_DAT {int(values['CONFIG_JIELI_BOARD_IIC1_SDA_PIN'])}",
         ])
     lines.append("")
     _insert_before_final_endif(app_config_file, "\n".join(lines), CAMERA_MARKER)
-
-
-def configure_camera_board_header(board_header: Path, path: str) -> None:
-    """State the AC792N CSI-2 (J47) or DVP0 (CAM2 / J49) connector wiring in board_demo.h.
-
-    PE11 is shared between UART0 RX and CAM1 PWDN, so CSI-2 parks UART0 RX at -1.
-    DVP0 uses PE07/PE08 (iic1), PE09 (reset), PD08 (xclk), PE03..PE05 and PD09..PE02.
-    """
-    if path == "wl83_csi2":
-        lines = [
-            CAMERA_MARKER,
-            "#undef TCFG_UART0_RX_IO",
-            "#define TCFG_UART0_RX_IO                    -1",
-            "",
-            "#define CONFIG_VIDEO0_ENABLE                1",
-            '#define TCFG_VIDEO0_IIC_SEL                 "iic2"',
-            "#define TCFG_VIDEO0_INTERFACE               2",
-            "#define TCFG_VIDEO0_XCLK                    IO_PORTE_10",
-            "#define TCFG_VIDEO0_PWDN                    IO_PORTE_11",
-            "#define TCFG_VIDEO0_RESET                   IO_PORTE_12",
-            "#define TCFG_VIDEO0_PORTS_GROUP             'A'",
-            "",
-        ]
-    elif path == "wl83_dvp0":
-        lines = [
-            CAMERA_MARKER,
-            "#define CONFIG_VIDEO0_ENABLE                1",
-            '#define TCFG_VIDEO0_IIC_SEL                 "iic1"',
-            "#define TCFG_VIDEO0_INTERFACE               0",
-            "#define TCFG_VIDEO0_XCLK                    IO_PORTD_08",
-            "#define TCFG_VIDEO0_PWDN                    -1",
-            "#define TCFG_VIDEO0_RESET                   IO_PORTE_09",
-            "#define TCFG_VIDEO0_PORTS_GROUP             'A'",
-            "",
-        ]
-    else:
-        return
-    _insert_before_final_endif(board_header, "\n".join(lines), CAMERA_MARKER)
-
-
-def configure_camera_board(board_file: Path, path: str, config_values=None) -> None:
-    """Register the vendor camera device(s) on the staged demo_hello board.
-
-    The sensor is not described here: the ISP probes the registered sensor
-    drivers and configures whichever module answers. The board supplies the
-    connector wiring (data pins, PCLK/HSYNC/VSYNC, XCLK/RESET) and, for the
-    SPI path, the SPI2 slave mode the J4 two-wire stream needs.
-    """
-    content = board_file.read_text(encoding="utf-8")
-    if CAMERA_MARKER in content:
-        return
-
-    include_anchor = '#include "asm/includes.h"'
-    if include_anchor not in content:
-        raise BuildError(f"Jieli board file has no asm include point: {board_file}")
-
-    if path in ("wl83_csi2", "wl83_dvp0"):
-        iface_cfg = (
-            "    .csi2 = {\n"
-            "        .data_lane_num = 1,\n"
-            "        .clk_rmap = CSI2_X0_LANE,\n"
-            "        .clk_inv  = 0,\n"
-            "        .d0_rmap  = CSI2_X1_LANE,\n"
-            "        .d0_inv   = 0,\n"
-            "        .tval_hstt = 12,\n"
-            "        .tval_stto = 12,\n"
-            "    },\n"
-            if path == "wl83_csi2"
-            else (
-                "    .dvp = {\n"
-                "        .group_port  = 0,\n"
-                "        .reverse     = 0,\n"
-                "        .shift       = 0,\n"
-                "        .timing_mode = 0,\n"
-                "        .scan_mode   = 0,\n"
-                "        .width_mode  = 0,\n"
-                "        .h_blank     = 0,\n"
-                "        .v_blank     = 0,\n"
-                "        .pclk_gpio   = IO_PORTE_03,\n"
-                "        .vsync_gpio  = IO_PORTE_04,\n"
-                "        .hsync_gpio  = IO_PORTE_05,\n"
-                "        .data_gpio   = {\n"
-                "            IO_PORTD_09, IO_PORTD_10, IO_PORTD_11, IO_PORTD_12, IO_PORTD_13,\n"
-                "            IO_PORTD_14, IO_PORTD_15, IO_PORTE_00, IO_PORTE_01, IO_PORTE_02,\n"
-                "        },\n"
-                "    },\n"
-            )
-        )
-        block = (
-            f"\n{CAMERA_MARKER}\n"
-            '#include "device/video/video.h"\n'
-            '#include "device/video/camera.h"\n'
-            '#include "device/video/fb.h"\n'
-            '#include "server/video_engine.h"\n'
-            "#ifdef CONFIG_VIDEO0_ENABLE\n"
-            "static const struct camera_platform_data tuya_camera0_data = {\n"
-            "    .iic_sel        = TCFG_VIDEO0_IIC_SEL,\n"
-            "    .xclk_gpio      = TCFG_VIDEO0_XCLK,\n"
-            "    .pwdn_gpio      = TCFG_VIDEO0_PWDN,\n"
-            "    .reset_gpio     = TCFG_VIDEO0_RESET,\n"
-            "    .online_detect  = NULL,\n"
-            "    .power_value    = 0,\n"
-            "    .interface      = TCFG_VIDEO0_INTERFACE,\n"
-            f"{iface_cfg}"
-            "};\n"
-            "static const struct video_subdevice_data tuya_video0_subdev[] = {\n"
-            "    { VIDEO_TAG_CAMERA, (void *)&tuya_camera0_data },\n"
-            "};\n"
-            "static const struct video_platform_data tuya_video0_data = {\n"
-            "    .data = tuya_video0_subdev,\n"
-            "    .num  = ARRAY_SIZE(tuya_video0_subdev),\n"
-            "};\n"
-            "#endif\n"
-        )
-        device_entries = (
-            f"{CAMERA_MARKER}\n"
-            "#ifdef CONFIG_VIDEO0_ENABLE\n"
-            '    { "video0.*",    &video_dev_ops,    (void *)&tuya_video0_data },\n'
-            '    { "videoengine", &video_engine_ops, NULL },\n'
-            '    { "fb5",         &fb_dev_ops,       NULL },\n'
-            "#endif\n"
-        )
-    elif path == "dvp":
-        block = (
-            f"\n{CAMERA_MARKER}\n"
-            '#include "video.h"\n'
-            '#include "camera.h"\n'
-            "static const struct camera_platform_data tuya_camera0_data = {\n"
-            "    .xclk_gpio      = IO_PORTH_02,\n"
-            # The TDD configures the sensor over IIC and drives its reset, so
-            # the vendor framework must not touch the pin.
-            "    .reset_gpio     = -1,\n"
-            "    .pwdn_gpio      = -1,\n"
-            "    .power_value    = 0,\n"
-            "    .interface      = SEN_INTERFACE0,\n"
-            "    .dvp = {\n"
-            "        .pclk_gpio  = IO_PORTA_08,\n"
-            "        .hsync_gpio = IO_PORTA_09,\n"
-            "        .vsync_gpio = IO_PORTA_10,\n"
-            "        .group_port = ISC_GROUPA,\n"
-            "        .data_gpio  = {\n"
-            "            IO_PORTA_07, IO_PORTA_06, IO_PORTA_05, IO_PORTA_04,\n"
-            "            IO_PORTA_03, IO_PORTA_02, IO_PORTA_01, IO_PORTA_00,\n"
-            "            -1, -1,\n"
-            "        },\n"
-            "    },\n"
-            "};\n"
-            "static const struct video_subdevice_data tuya_video0_subdev[] = {\n"
-            "    { VIDEO_TAG_CAMERA, (void *)&tuya_camera0_data },\n"
-            "};\n"
-            "static const struct video_platform_data tuya_video0_data = {\n"
-            "    .data = tuya_video0_subdev,\n"
-            "    .num  = ARRAY_SIZE(tuya_video0_subdev),\n"
-            "};\n"
-        )
-        device_entries = (
-            f"{CAMERA_MARKER}\n"
-            '    { "video0.*", &video_dev_ops, (void *)&tuya_video0_data },\n'
-        )
-    else:
-        block = (
-            f"\n{CAMERA_MARKER}\n"
-            '#include "video.h"\n'
-            '#include "camera.h"\n'
-            '#include "asm/spi.h"\n'
-            "static const struct camera_platform_data tuya_camera1_data = {\n"
-            # SPI camera on J4: the vendor board files use no DVP interface
-            # for camera1 (demo_DevKitBoard: interface -1, every dvp pin -1)
-            # because the stream arrives on SPI2, not the ISP. Declaring
-            # SEN_INTERFACE0 here made video1 claim the ISC group-A pads even
-            # though PA3 (PCLK) is wired to SPI2. XCLK is driven by the adapter
-            # (gpio_output_channle on PH2), so give the pin to the video1
-            # driver (xclk_hz 0 -> 24 MHz) and re-arm it from the adapter after
-            # dev_open, because open clears the channel on this board.
-            "    .xclk_gpio      = IO_PORTH_02,\n"
-            "    .reset_gpio     = IO_PORTH_03,\n"
-            "    .pwdn_gpio      = -1,\n"
-            "    .power_value    = 0,\n"
-            "    .interface      = -1,\n"
-            "    .dvp = {\n"
-            "        .pclk_gpio  = -1,\n"
-            "        .hsync_gpio = -1,\n"
-            "        .vsync_gpio = -1,\n"
-            "        .group_port = -1,\n"
-            "        .data_gpio  = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 },\n"
-            "    },\n"
-            "};\n"
-            "static const struct video_subdevice_data tuya_video1_subdev[] = {\n"
-            "    { VIDEO_TAG_CAMERA, (void *)&tuya_camera1_data },\n"
-            "};\n"
-            "static const struct video_platform_data tuya_video1_data = {\n"
-            "    .data = tuya_video1_subdev,\n"
-            "    .num  = ARRAY_SIZE(tuya_video1_subdev),\n"
-            "};\n"
-            "SPI2_PLATFORM_DATA_BEGIN(tuya_spi2_data)\n"
-            # 40 MHz is what the vendor DevKitBoard board data uses for the same
-            # J4 SPI-CAM socket; keeping it avoids sampling margin errors that
-            # show up as isolated corrupted lines.
-            "    .clk  = 40000000,\n"
-            "    .mode = SPI_DUAL_MODE,\n"
-            "    .port = 'C',\n"
-            f"    .attr = {camera_spi_attr(config_values)},\n"
-            "SPI2_PLATFORM_DATA_END()\n"
-        )
-        device_entries = (
-            f"{CAMERA_MARKER}\n"
-            '    { "video1.*", &video_dev_ops, (void *)&tuya_video1_data },\n'
-            '    { "spi2", &spi_dev_ops, (void *)&tuya_spi2_data },\n'
-        )
-
-    content = content.replace(include_anchor, include_anchor + "\n" + block, 1)
-    device_table = "REGISTER_DEVICES(device_table) = {"
-    if device_table not in content:
-        raise BuildError(f"Jieli board file has no device table: {board_file}")
-    content = content.replace(device_table, device_table + "\n" + device_entries, 1)
-    write_staged_text(board_file, content)

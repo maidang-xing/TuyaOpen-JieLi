@@ -17,6 +17,7 @@
 #include "audio_dac.h"
 #include "cpu/wl83/audio_config.h"
 #include "adc_file.h"
+#include "tkl_system.h"
 #elif !defined(JIELI_SELECTED_CHIP_WL82)
 #error "Jieli audio requires a selected chip"
 #endif
@@ -79,7 +80,7 @@ void jieli_audio_native_critical_exit(uintptr_t state);
 
 /* Same translation unit family: declared here rather than in a private header. */
 void tkl_jieli_vad_feed_capture(const uint8_t *data, size_t size);
-#if defined(ENABLE_AUDIO) && (ENABLE_AUDIO == 1) && defined(JIELI_SELECTED_CHIP_WL82)
+#if defined(ENABLE_TAL_AUDIO) && (ENABLE_TAL_AUDIO == 1) && defined(JIELI_SELECTED_CHIP_WL82)
 /* Echo canceller on the TAL archive's speexdsp engine: playback taps the
  * reference signal, capture runs the cancellation before the frame reaches
  * the application (VAD, KWS and voice all see the cleaned mic). */
@@ -157,7 +158,7 @@ static void __capture(void *cookie, const uint8_t *data, size_t size, uint64_t p
         goto __done;
     }
     memcpy(copy, data, size);
-#if defined(ENABLE_AUDIO) && (ENABLE_AUDIO == 1) && defined(JIELI_SELECTED_CHIP_WL82)
+#if defined(ENABLE_TAL_AUDIO) && (ENABLE_TAL_AUDIO == 1) && defined(JIELI_SELECTED_CHIP_WL82)
     tuya_audio_aec_process((int16_t *)copy, (int)(size / 2u));
     tkl_jieli_kws_feed_capture((const uint8_t *)copy, size);
 #endif
@@ -517,6 +518,8 @@ OPERATE_RET tkl_ao_put_frame(int32_t card, TKL_AO_CHN_E chn, void *handle, TKL_A
 OPERATE_RET tkl_ao_clear_buffer(int32_t card, TKL_AO_CHN_E chn)
 {
     if (!__card_valid(card) || chn != TKL_AO_0) return OPRT_INVALID_PARM;
+    /* TuyaOpen also calls clear_buffer on normal playback EOF. Draining
+     * here avoids cutting off the last syllable of a reply. */
     return tkl_ao_stop(card, chn, NULL);
 }
 
@@ -527,16 +530,16 @@ OPERATE_RET tkl_ao_stop(int32_t card, TKL_AO_CHN_E chn, void *handle)
     if (!__card_valid(card) || chn != TKL_AO_0 || !__ao_handle_valid(handle)) return OPRT_INVALID_PARM;
     if (!s_ao.initialized) return OPRT_OK;
 
-    /* Drain accepted audio before stopping the hardware and closing the DAC.
-     * Chip divergence: on wl83 the flush below really drains (it waits for
-     * audio_dac_idle), but on wl82 jieli_audio_native_ao_flush() just zeroes
-     * the software queue and returns, so up to JIELI_AUDIO_PLAY_QUEUE_SIZE
-     * (~16 KiB, ~0.5 s at 16 kHz mono) of already-accepted PCM is dropped on
-     * AC791. The vendor wl82 SDK exposes no DAC-idle query, so a real drain
-     * is deferred; do not assume this call drains on both chips. */
+    /* Drain normal EOF. Never carry a failed WL82 drain into the next reply. */
     flush_ret = __map_native_result(jieli_audio_native_ao_flush(s_ao.stream));
     if (flush_ret != OPRT_OK) {
-        /* Keep the native writer alive so a later flush can finish draining. */
+#if defined(JIELI_SELECTED_CHIP_WL82)
+        stop_ret = __map_native_result(jieli_audio_native_ao_stop(s_ao.stream));
+        if (stop_ret != OPRT_OK) {
+            s_ao.started = 0;
+            return stop_ret;
+        }
+#endif
         s_ao.started = 0;
         return flush_ret;
     }
@@ -590,16 +593,15 @@ OPERATE_RET tkl_ai_detect_get_result(int32_t card, TKL_MEDIA_DETECT_TYPE_E type,
 
 #define WL83_CAPTURE_DMA_POINTS       320u
 #define WL83_CAPTURE_DMA_BUFFER_COUNT 2u
-#define WL83_CAPTURE_QUEUE_SIZE       (8u * 1024u)
 #define WL83_CAPTURE_FRAME_SIZE       (WL83_CAPTURE_DMA_POINTS * sizeof(s16))
+/* 24 complete 20 ms frames cover the observed JPEG display burst.
+ * Dispatch immediately on the first frame, never wait for a batch. */
+#define WL83_CAPTURE_QUEUE_SIZE       (24u * WL83_CAPTURE_FRAME_SIZE)
 #define WL83_CAPTURE_CHANNEL_LIMIT    AUDIO_ADC_MAX_NUM
 #define WL83_CAPTURE_TASK_NAME        "tuya_audio_capture"
-/* Keep in sync with the vendor app-task row injected by
- * tools/jieli_build/audio_profile.py (app_tasks:
- * {"tuya_audio_capture", 12, 768, 64} — same name, priority and stack). The
- * playback task is not in that table; its stack is chosen to match here. */
+/* Match jieli_app_entry.c. Run above UI (13), below audio_server (16). */
 #define WL83_CAPTURE_TASK_STACK       768
-#define WL83_CAPTURE_TASK_PRIORITY    12
+#define WL83_CAPTURE_TASK_PRIORITY    14
 #define WL83_PLAY_QUEUE_SIZE          (16u * 1024u)
 #define WL83_PLAY_TASK_NAME           "tuya_audio_playback"
 #define WL83_PLAY_TASK_STACK          768
@@ -669,6 +671,8 @@ typedef struct {
     uint8_t writer_output_logged;
     uint32_t queued_total;
     uint32_t written_total;
+    uint32_t error_bytes;
+    uint32_t discarded_bytes;
 } WL83_PLAY_STATE_T;
 
 static OS_SEM s_capture_sem;
@@ -699,7 +703,7 @@ void jieli_audio_native_critical_exit(uintptr_t state)
 static void __capture_queue_write(const uint8_t *data, uint32_t size)
 {
     uint32_t first;
-    uint8_t queued = 0;
+    uint8_t wake = 0;
 
     if (data == NULL || size == 0 || size > WL83_CAPTURE_QUEUE_SIZE) {
         return;
@@ -716,14 +720,15 @@ static void __capture_queue_write(const uint8_t *data, uint32_t size)
             memcpy(s_capture_queue, data + first, size - first);
         }
         s_capture.write_pos = (s_capture.write_pos + size) % WL83_CAPTURE_QUEUE_SIZE;
+        /* The consumer drains all complete frames per wakeup. */
+        wake = s_capture.used < WL83_CAPTURE_FRAME_SIZE && s_capture.used + size >= WL83_CAPTURE_FRAME_SIZE;
         s_capture.used += size;
-        queued = 1;
     } else if (s_capture.running) {
         ++s_capture.dropped_frames;
     }
     media_irq_enable();
 
-    if (queued && s_capture_sem_ready) {
+    if (wake && s_capture_sem_ready) {
         (void)os_sem_post(&s_capture_sem);
     }
 }
@@ -775,12 +780,15 @@ static void __capture_dispatch_task(void *arg)
 
     for (;;) {
         (void)os_sem_pend(&s_capture_sem, 0);
+        uint32_t peak = 0;
+        uint32_t drops = 0;
+        uint32_t max_callback_ms = 0;
+        uint32_t first_ms = (uint32_t)tkl_system_get_millisecond();
 
         for (;;) {
             JIELI_AUDIO_NATIVE_CAPTURE_CB callback;
             void *cookie;
             uint32_t first;
-            uint8_t dispatch = 0;
 
             media_irq_disable();
             if (!s_capture.running || s_capture.used < sizeof(frame) || s_capture.callback == NULL) {
@@ -788,6 +796,11 @@ static void __capture_dispatch_task(void *arg)
                 break;
             }
 
+            if (s_capture.used > peak) {
+                peak = s_capture.used;
+            }
+            drops += s_capture.dropped_frames;
+            s_capture.dropped_frames = 0;
             first = WL83_CAPTURE_QUEUE_SIZE - s_capture.read_pos;
             if (first > sizeof(frame)) {
                 first = sizeof(frame);
@@ -801,17 +814,38 @@ static void __capture_dispatch_task(void *arg)
             ++s_capture.callbacks_inflight;
             callback = s_capture.callback;
             cookie = s_capture.cookie;
-            dispatch = 1;
             media_irq_enable();
 
-            if (dispatch) {
-                callback(cookie, frame, sizeof(frame), 0);
-                media_irq_disable();
-                --s_capture.callbacks_inflight;
-                media_irq_enable();
+            uint32_t start = (uint32_t)tkl_system_get_millisecond();
+            callback(cookie, frame, sizeof(frame), 0);
+            uint32_t elapsed = (uint32_t)tkl_system_get_millisecond() - start;
+            media_irq_disable();
+            --s_capture.callbacks_inflight;
+            media_irq_enable();
+            if (elapsed > max_callback_ms) {
+                max_callback_ms = elapsed;
             }
         }
+        /* A blocking UART print while catching up can cause more ADC loss. */
+        if (drops || max_callback_ms >= 80u || peak >= 4u * WL83_CAPTURE_FRAME_SIZE) {
+            printf("[JIELI_AUDIO_WL83] capture callback_ms=%u dropped=%u peak_bytes=%u drain_ms=%u\n",
+                   (unsigned)max_callback_ms, (unsigned)drops, (unsigned)peak,
+                   (unsigned)((uint32_t)tkl_system_get_millisecond() - first_ms));
+        }
     }
+}
+
+static void __play_report(const char *event)
+{
+    (void)os_mutex_pend(&s_play_lock, 0);
+    uint32_t accepted = s_play.queued_total;
+    uint32_t written = s_play.written_total;
+    uint32_t discarded = s_play.discarded_bytes;
+    uint32_t failed = s_play.error_bytes;
+    uint32_t queued = s_play.used;
+    (void)os_mutex_post(&s_play_lock);
+    printf("[JIELI_AUDIO_WL83] %s: accepted=%u written=%u discarded=%u failed=%u queued=%u\n",
+           event, (unsigned)accepted, (unsigned)written, (unsigned)discarded, (unsigned)failed, (unsigned)queued);
 }
 
 static void __playback_write_task(void *arg)
@@ -871,6 +905,7 @@ static void __playback_write_task(void *arg)
 
             (void)os_mutex_pend(&s_play_lock, 0);
             s_play.write_error = ret;
+            s_play.error_bytes += s_play.used;
             s_play.read_pos = s_play.write_pos;
             s_play.used = 0;
             s_play.writer_inflight = 0;
@@ -988,10 +1023,8 @@ static int __capture_resources_open(void)
         return 0;
     }
     audio_adc_file_init();
-    printf("[JIELI_AUDIO_WL83] ADC capture open: map=0x%x board_mics=%u all_channels=%u async=%d vm_map=0x%x\n",
-           (unsigned)channel_map, (unsigned)JIELI_AUDIO_MIC_CHANNEL_COUNT,
-           (unsigned)JIELI_AUDIO_ADC_ALL_CHANNEL_OPEN, config_adc_async_en,
-           (unsigned)audio_adc_file_get_mic_en_map());
+    printf("[JIELI_AUDIO_WL83] ADC capture open: map=0x%x async=%d vm_map=0x%x\n", (unsigned)channel_map,
+           config_adc_async_en, (unsigned)audio_adc_file_get_mic_en_map());
     /* adc_file_mic_open() takes a channel bitmask and walks its set bits itself,
      * so this loop mirrors what it does internally; keeping it separate lets a
      * failing onboard input be logged before the vendor ADC asserts. The vendor
@@ -1147,6 +1180,7 @@ int jieli_audio_native_ai_start(void)
     media_irq_disable();
     s_capture.running = 1;
     s_capture.read_pos = s_capture.write_pos = s_capture.used = 0;
+    s_capture.dropped_frames = 0;
     media_irq_enable();
 
     ret = audio_adc_mic_start(&s_capture.mic);
@@ -1375,6 +1409,8 @@ int jieli_audio_native_ao_start(void *stream)
      * also starts the DAC FIFO channel before writing PCM. */
     audio_dac_channel_start(NULL);
     (void)os_mutex_pend(&s_play_lock, 0);
+    s_play.queued_total = s_play.written_total = 0;
+    s_play.discarded_bytes = s_play.error_bytes = 0;
     s_play.running = 1;
     s_play.accepting_writes = 1;
     s_play.draining = 0;
@@ -1421,6 +1457,7 @@ int jieli_audio_native_ao_stop(void *stream)
 
     (void)os_mutex_pend(&s_play_lock, 0);
     /* STOP means interrupt playback promptly and discard software-queued PCM. */
+    s_play.discarded_bytes += s_play.used;
     s_play.read_pos = s_play.write_pos;
     s_play.used = 0;
     channel_open = s_play.channel_open;
@@ -1443,6 +1480,7 @@ int jieli_audio_native_ao_stop(void *stream)
     s_play.accepting_writes = 0;
     s_play.channel_open = 0;
     (void)os_mutex_post(&s_play_lock);
+    __play_report("speaker stopped");
     return 0;
 }
 
@@ -1563,12 +1601,15 @@ int jieli_audio_native_ao_flush(void *stream)
         (void)os_mutex_post(&s_play_lock);
         return -4;
     }
+    if (!s_play.running) {
+        (void)os_mutex_post(&s_play_lock);
+        return 0;
+    }
     s_play.accepting_writes = 0;
     s_play.draining = 1;
     dac = s_play.dac;
     (void)os_mutex_post(&s_play_lock);
-    printf("[JIELI_AUDIO_WL83] draining speaker queue: queued=%u session_in=%u session_out=%u\n",
-           (unsigned)s_play.used, (unsigned)s_play.queued_total, (unsigned)s_play.written_total);
+    __play_report("draining speaker queue");
 
     for (;;) {
         (void)os_mutex_pend(&s_play_lock, 0);
@@ -1612,8 +1653,7 @@ int jieli_audio_native_ao_flush(void *stream)
                 (void)os_mutex_pend(&s_play_lock, 0);
                 s_play.draining = 0;
                 (void)os_mutex_post(&s_play_lock);
-                printf("[JIELI_AUDIO_WL83] speaker queue drained: session_in=%u session_out=%u\n",
-                       (unsigned)s_play.queued_total, (unsigned)s_play.written_total);
+                __play_report("speaker queue drained");
                 return 0;
             }
         } else {
@@ -1621,10 +1661,7 @@ int jieli_audio_native_ao_flush(void *stream)
         }
 
         if (retries++ >= WL83_PLAY_DRAIN_LIMIT) {
-            printf("[JIELI_AUDIO_WL83] speaker drain timeout: queued=%u writer=%u dac_idle=%d "
-                   "session_in=%u session_out=%u\n",
-                   (unsigned)queued_bytes, (unsigned)writer_inflight, audio_dac_idle(dac),
-                   (unsigned)s_play.queued_total, (unsigned)s_play.written_total);
+            __play_report("speaker drain timeout");
             /* Leave draining enabled: the background writer can still deliver
              * accepted PCM, and a later flush/stop can retry the idle wait. */
             return OPRT_TIMEOUT;
@@ -1694,9 +1731,11 @@ typedef struct {
     uint8_t sem_ready;
     uint8_t initialized;
     uint8_t running;
+    uint8_t draining;
 } AUDIO_PLAY_STATE_T;
 
 static OS_MUTEX s_audio_lock;
+static OS_MUTEX s_ao_lock;
 static uint8_t s_audio_lock_ready;
 static AUDIO_CAPTURE_SESSION_T s_capture_sessions[JIELI_AUDIO_CAPTURE_SESSION_COUNT];
 static AUDIO_CAPTURE_STATE_T s_capture;
@@ -1731,6 +1770,10 @@ int jieli_audio_native_prepare(void)
     ret = os_mutex_create(&s_audio_lock);
     if (ret != 0) {
         printf("[JIELI_AUDIO] mutex creation failed: %d\n", ret);
+        return -1;
+    }
+    if (os_mutex_create(&s_ao_lock) != 0) {
+        (void)os_mutex_del(&s_audio_lock, 0);
         return -1;
     }
     s_audio_lock_ready = 1;
@@ -2107,8 +2150,20 @@ static int __play_open_decoder(void)
     return server_request(s_play.server, AUDIO_REQ_DEC, &req);
 }
 
+/* Serialize server lifetime without blocking the decoder's queue callbacks. */
+static void ao_unlock(OS_MUTEX **mutex)
+{
+    if (*mutex) (void)os_mutex_post(*mutex);
+}
+
+#define AO_GUARD() \
+    OS_MUTEX *guard __attribute__((cleanup(ao_unlock))) = NULL; \
+    if (!s_audio_lock_ready || os_mutex_pend(&s_ao_lock, 0) != 0) return -1; \
+    guard = &s_ao_lock
+
 int jieli_audio_native_ao_init(const JIELI_AUDIO_NATIVE_PCM_CONFIG_T *config, void **stream)
 {
+    AO_GUARD();
     union audio_req req;
     int ret;
     if (config == NULL || stream == NULL) {
@@ -2165,11 +2220,31 @@ int jieli_audio_native_ao_init(const JIELI_AUDIO_NATIVE_PCM_CONFIG_T *config, vo
 
 int jieli_audio_native_ao_start(void *stream)
 {
+    AO_GUARD();
     union audio_req req;
     int ret;
     if (stream != &s_play || !s_play.initialized) return -2;
+    if (s_play.server == NULL) {
+        /* An unconfirmed STOP closed the old server. Rebuild the decoder
+         * before accepting any more PCM on this handle. */
+        s_play.server = server_open("audio_server", "dec");
+        if (s_play.server == NULL) return -1;
+        if (__play_open_decoder() != 0) {
+            server_close(s_play.server);
+            s_play.server = NULL;
+            return -1;
+        }
+    }
     __lock();
+    if (s_play.running && s_play.draining) {
+        /* A previous drain timed out. Resume the existing decoder, keeping
+         * the pending PCM ahead of new data. Do not issue a second START. */
+        s_play.draining = 0;
+        __unlock();
+        return 0;
+    }
     s_play.running = 1;
+    s_play.draining = 0;
     __unlock();
     memset(&req, 0, sizeof(req));
     req.dec.cmd = AUDIO_DEC_START;
@@ -2212,19 +2287,16 @@ int jieli_audio_native_ao_start(void *stream)
     return 0;
 }
 
-int jieli_audio_native_ao_stop(void *stream)
+static int ao_stop_locked(void *stream)
 {
     union audio_req req;
     if (stream != &s_play || !s_play.initialized) return -2;
-    /* The caller flushes first, and that flush only waits on our own queue; the
-     * vendor decoder is still holding up to JIELI_AUDIO_PLAY_TAIL_BUF_SIZE of
-     * PCM, with the DAC FIFO behind it. Let that play out before the decoder is
-     * stopped, otherwise the last syllable of every reply is cut (the previous
-     * 16 KiB depth dropped up to half a second). */
-    if (s_play.running) {
-        os_time_dly(JIELI_AO_TAIL_SETTLE_TICKS);
-    }
     __lock();
+    if (!s_play.running) {
+        __unlock();
+        return 0;
+    }
+    s_play.draining = 0;
     s_play.running = 0;
     s_play.read_pos = s_play.write_pos = s_play.used = 0;
     __unlock();
@@ -2232,26 +2304,37 @@ int jieli_audio_native_ao_stop(void *stream)
     memset(&req, 0, sizeof(req));
     req.dec.cmd = AUDIO_DEC_STOP;
     if (server_request(s_play.server, AUDIO_REQ_DEC, &req) != 0) {
-        /* The vendor ends and closes the decoder by itself when playback
-         * reaches its end ("audio dec end" -> "pcm_decoder_close"), so a STOP
-         * sent after that is rejected. The decoder is already in the state this
-         * call exists to produce, so report success rather than failing the
-         * caller's close - measured on AC791 as tdl_audio_close() returning -1
-         * on every round of a repeated open/close loop while the cycle itself
-         * completed correctly. */
-        printf("[JIELI_AUDIO] decoder STOP rejected; already stopped\n");
+        /* Natural EOF can close the decoder before STOP arrives. If the
+         * SDK cannot confirm that state, close the server synchronously
+         * instead of leaving a potentially active decoder behind. */
+        memset(&req, 0, sizeof(req));
+        req.dec.cmd = AUDIO_DEC_GET_STATUS;
+        int status_rc = server_request(s_play.server, AUDIO_REQ_DEC, &req);
+        if (status_rc != 0 || req.dec.status != AUDIO_DEC_STOP) {
+            printf("[JIELI_AUDIO] STOP unconfirmed, closing decoder server (rc=%d state=%u)\n",
+                   status_rc, (unsigned)req.dec.status);
+            server_close(s_play.server);
+            s_play.server = NULL;
+        }
     }
     return 0;
 }
 
+int jieli_audio_native_ao_stop(void *stream)
+{
+    AO_GUARD();
+    return ao_stop_locked(stream);
+}
+
 int jieli_audio_native_ao_uninit(void *stream)
 {
+    AO_GUARD();
     if (stream != &s_play) return -2;
     if (!s_play.initialized) return 0;
-    if (s_play.running && jieli_audio_native_ao_stop(stream) != 0) return -1;
+    if (s_play.running && ao_stop_locked(stream) != 0) return -1;
     /* The WL82 PCM sample and both audio_server.h headers expose STOP; neither
      * SDK declares AUDIO_DEC_CLOSE. Match the vendor sample's STOP + close. */
-    server_close(s_play.server);
+    if (s_play.server != NULL) server_close(s_play.server);
     s_play.server = NULL;
     __lock();
     s_play.initialized = 0;
@@ -2263,6 +2346,7 @@ int jieli_audio_native_ao_uninit(void *stream)
 
 int jieli_audio_native_ao_set_volume(void *stream, int volume)
 {
+    AO_GUARD();
     union audio_req req;
     int running;
     if (stream != &s_play || volume < 0 || volume > 100) return -2;
@@ -2289,7 +2373,7 @@ int jieli_audio_native_ao_set_volume(void *stream, int volume)
     req.dec.volume = (u8)volume;
     /* Keep both fields in step, as the vendor's players do. */
     req.dec.digital_volume = (u8)volume;
-    if (server_request(s_play.server, AUDIO_REQ_DEC, &req) != 0) return -1;
+    if (!s_play.server || server_request(s_play.server, AUDIO_REQ_DEC, &req) != 0) return -1;
     return 0;
 }
 
@@ -2306,11 +2390,8 @@ int jieli_audio_native_ao_write(void *stream, const uint8_t *data, size_t size)
     u32 first;
     if (stream != &s_play || data == NULL || size == 0 || size > JIELI_AUDIO_PLAY_QUEUE_SIZE || (size & 1u))
         return -2;
-#if defined(ENABLE_AUDIO) && (ENABLE_AUDIO == 1) && defined(JIELI_SELECTED_CHIP_WL82)
-    tuya_audio_aec_ref_write((const int16_t *)data, (int)(size / 2u));
-#endif
     __lock();
-    if (!s_play.running) {
+    if (!s_play.running || s_play.draining) {
         __unlock();
         return -4;
     }
@@ -2325,6 +2406,10 @@ int jieli_audio_native_ao_write(void *stream, const uint8_t *data, size_t size)
     s_play.write_pos = (s_play.write_pos + (u32)size) % JIELI_AUDIO_PLAY_QUEUE_SIZE;
     s_play.used += (u32)size;
     __unlock();
+    /* Feed AEC once per accepted write, never on backpressure retries. */
+#if defined(ENABLE_TAL_AUDIO) && (ENABLE_TAL_AUDIO == 1) && defined(JIELI_SELECTED_CHIP_WL82)
+    tuya_audio_aec_ref_write((const int16_t *)data, (int)(size / 2u));
+#endif
     (void)os_sem_post(&s_play.data_sem);
     return 0;
 }
@@ -2335,29 +2420,24 @@ int jieli_audio_native_ao_flush(void *stream)
 
     if (stream != &s_play) return -2;
 
-    /* Let the decoder consume what is already queued before clearing it.
-     *
-     * The vendor calls our fread from the DAC path at realtime rate, so the
-     * queue holds up to ~0.5 s of PCM that has been accepted but not yet
-     * played. Zeroing it immediately truncated the tail of every utterance -
-     * measured on AC791 as speech that stops mid-word. wl83 can wait on
-     * audio_dac_idle(); wl82 exposes no such query, so wait on our own queue,
-     * which the fread callback drains. */
+    /* Seal producers before observing an empty queue. A timed-out drain
+     * preserves accepted PCM for retry. Only an explicit stop discards it. */
     for (;;) {
-        uint32_t used;
-        int running;
         __lock();
-        used = s_play.used;
-        running = s_play.running;
+        uint32_t used = s_play.used;
+        int running = s_play.running;
+        if (running) s_play.draining = 1;
         __unlock();
-        if (used == 0 || !running || waited >= JIELI_AUDIO_PLAY_FLUSH_LIMIT) break;
+        if (!running) return used ? -4 : 0;
+        if (!used) {
+            os_time_dly(JIELI_AO_TAIL_SETTLE_TICKS);
+            return 0;
+        }
+        if (waited++ >= JIELI_AUDIO_PLAY_FLUSH_LIMIT) {
+            printf("[JIELI_AUDIO] drain timeout: queued=%u\n", (unsigned)used);
+            return OPRT_TIMEOUT;
+        }
         os_time_dly(1);
-        ++waited;
     }
-
-    __lock();
-    s_play.read_pos = s_play.write_pos = s_play.used = 0;
-    __unlock();
-    return 0;
 }
 #endif

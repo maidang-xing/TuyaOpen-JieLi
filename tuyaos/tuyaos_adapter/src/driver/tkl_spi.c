@@ -1,46 +1,26 @@
+#include "jieli/jieli_gpio_map.h"
 #include "tkl_spi.h"
+#include "jieli/jieli_pinmux_internal.h"
 #include "tuya_error_code.h"
 
 #include <stdint.h>
 
 #include "device.h"
+#include "system/spinlock.h"
 #include "asm/spi.h"
 
 #if defined(JIELI_SELECTED_CHIP_WL83)
 #include "asm/gpio.h"
-#include "jieli_pinmux_internal.h"
 
-/* The board states its SPI pins once, in its Kconfig; the platform stages
- * them into tuya_board_periph_config.h, which is force-included into every
- * object of the build. The defaults below only matter for a board that
- * declares nothing (or a build that bypasses the platform staging). */
-#ifndef TUYA_BOARD_SPI0_CLK_PIN
-#define TUYA_BOARD_SPI0_CLK_PIN IO_PORTC_03
-#endif
-#ifndef TUYA_BOARD_SPI0_DO_PIN
-#define TUYA_BOARD_SPI0_DO_PIN IO_PORTC_04
-#endif
-#ifndef TUYA_BOARD_SPI0_DI_PIN
-#define TUYA_BOARD_SPI0_DI_PIN IO_PORTC_05
-#endif
-#ifndef TUYA_BOARD_SPI1_CLK_PIN
-#define TUYA_BOARD_SPI1_CLK_PIN IO_PORTC_00
-#endif
-#ifndef TUYA_BOARD_SPI1_DO_PIN
-#define TUYA_BOARD_SPI1_DO_PIN IO_PORTC_01
-#endif
-#ifndef TUYA_BOARD_SPI1_DI_PIN
-#define TUYA_BOARD_SPI1_DI_PIN IO_PORTC_02
-#endif
-#ifndef TUYA_BOARD_SPI2_CLK_PIN
-#define TUYA_BOARD_SPI2_CLK_PIN IO_PORTD_02
-#endif
-#ifndef TUYA_BOARD_SPI2_DO_PIN
-#define TUYA_BOARD_SPI2_DO_PIN IO_PORTD_03
-#endif
-#ifndef TUYA_BOARD_SPI2_DI_PIN
-#define TUYA_BOARD_SPI2_DI_PIN IO_PORTD_04
-#endif
+JIELI_CHECK_PIN(JIELI_BOARD_SPI0_CLK_PIN);
+JIELI_CHECK_PIN(JIELI_BOARD_SPI0_DO_PIN);
+JIELI_CHECK_PIN(JIELI_BOARD_SPI0_DI_PIN);
+JIELI_CHECK_PIN(JIELI_BOARD_SPI1_CLK_PIN);
+JIELI_CHECK_PIN(JIELI_BOARD_SPI1_DO_PIN);
+JIELI_CHECK_PIN(JIELI_BOARD_SPI1_DI_PIN);
+JIELI_CHECK_PIN(JIELI_BOARD_SPI2_CLK_PIN);
+JIELI_CHECK_PIN(JIELI_BOARD_SPI2_DO_PIN);
+JIELI_CHECK_PIN(JIELI_BOARD_SPI2_DI_PIN);
 
 /* The adapter owns all three controllers: the platform strips the vendor
  * board's spi nodes, so these are the only registrations of those names.
@@ -49,21 +29,40 @@
  * tkl_io_pinmux_config(pin, TUYA_SPIn_CLK/MOSI/MISO) before the first
  * tkl_spi_init(): the vendor driver latches whatever is in this struct at
  * dev_open(), so the request has to be in place by then. Port A holds the IIC
- * adapter's pins, PB4/PB5 are this adapter's UART1 pads and PB8..PB13 carry
+ * adapter's pins, PB4/PB5 are this adapter's UART2 pads and PB8..PB13 carry
  * the MCPWM channels, which is why the board defaults avoid them.
  *
  * CS is left unconnected: the vendor driver has no automatic chip-select on a
  * dev_write/dev_read, and the vendor master example drives CS as a plain GPIO
  * around each transfer. tkl_spi_send/tkl_spi_recv keep the same contract. */
-static struct spi_platform_data s_spi0_pd = {
-    .io = {
+static const spi_io_t s_spi_defaults[] = {
+    {
         .cs_pin  = -1,
-        .di_pin  = TUYA_BOARD_SPI0_DI_PIN,
-        .do_pin  = TUYA_BOARD_SPI0_DO_PIN,
-        .clk_pin = TUYA_BOARD_SPI0_CLK_PIN,
+        .di_pin  = JIELI_BOARD_SPI0_DI_PIN,
+        .do_pin  = JIELI_BOARD_SPI0_DO_PIN,
+        .clk_pin = JIELI_BOARD_SPI0_CLK_PIN,
         .d2_pin  = -1,
         .d3_pin  = -1,
     },
+    {
+        .cs_pin  = -1,
+        .di_pin  = JIELI_BOARD_SPI1_DI_PIN,
+        .do_pin  = JIELI_BOARD_SPI1_DO_PIN,
+        .clk_pin = JIELI_BOARD_SPI1_CLK_PIN,
+        .d2_pin  = -1,
+        .d3_pin  = -1,
+    },
+    {
+        .cs_pin  = -1,
+        .di_pin  = JIELI_BOARD_SPI2_DI_PIN,
+        .do_pin  = JIELI_BOARD_SPI2_DO_PIN,
+        .clk_pin = JIELI_BOARD_SPI2_CLK_PIN,
+        .d2_pin  = -1,
+        .d3_pin  = -1,
+    },
+};
+
+static struct spi_platform_data s_spi0_pd = {
     .clk                = 1000000,
     .mode               = SPI_STD_MODE,
     .priority           = 6,
@@ -77,14 +76,6 @@ static struct spi_platform_data s_spi0_pd = {
 };
 
 static struct spi_platform_data s_spi1_pd = {
-    .io = {
-        .cs_pin  = -1,
-        .di_pin  = TUYA_BOARD_SPI1_DI_PIN,
-        .do_pin  = TUYA_BOARD_SPI1_DO_PIN,
-        .clk_pin = TUYA_BOARD_SPI1_CLK_PIN,
-        .d2_pin  = -1,
-        .d3_pin  = -1,
-    },
     .clk                = 1000000,
     .mode               = SPI_STD_MODE,
     .priority           = 6,
@@ -98,14 +89,6 @@ static struct spi_platform_data s_spi1_pd = {
 };
 
 static struct spi_platform_data s_spi2_pd = {
-    .io = {
-        .cs_pin  = -1,
-        .di_pin  = TUYA_BOARD_SPI2_DI_PIN,
-        .do_pin  = TUYA_BOARD_SPI2_DO_PIN,
-        .clk_pin = TUYA_BOARD_SPI2_CLK_PIN,
-        .d2_pin  = -1,
-        .d3_pin  = -1,
-    },
     .clk                = 1000000,
     .mode               = SPI_STD_MODE,
     .priority           = 6,
@@ -118,6 +101,7 @@ static struct spi_platform_data s_spi2_pd = {
     .reg                = JL_SPI2,
 };
 
+REGISTER_DEVICE(spi1_node) = { "spi1", &spi_dev_ops, (void *)&s_spi1_pd };
 REGISTER_DEVICE(spi0_node) = { "spi0", &spi_dev_ops, (void *)&s_spi0_pd };
 REGISTER_DEVICE(spi2_node) = { "spi2", &spi_dev_ops, (void *)&s_spi2_pd };
 
@@ -136,6 +120,7 @@ static void jieli_spi_apply_requested_pins(TUYA_SPI_NUM_E port)
         return;
     }
     pd = s_spi_pd[port];
+    pd->io = s_spi_defaults[port];
     jieli_pinmux_spi_pins_get(port, &clk_pin, &do_pin, &di_pin);
     if (clk_pin != UINT32_MAX) pd->io.clk_pin = (int)clk_pin;
     if (do_pin != UINT32_MAX) pd->io.do_pin = (int)do_pin;
@@ -143,10 +128,8 @@ static void jieli_spi_apply_requested_pins(TUYA_SPI_NUM_E port)
 }
 #else
 
-/* WL82 picks one pin group out of the SDK's fixed table, and the baud rate is
- * baked into the platform data at compile time (there is no SET_BAUDRATE
- * ioctl). Group 0 of SPI1 is PB6 CLK / PB7 DO / PB5 DI, the same route the
- * vendor DevKitBoard uses.
+/* WL82 picks one pin group out of the SDK's fixed table, and reads the clock
+ * from platform data at dev_open(). The board selects a complete SDK route.
  *
  * asm/spi.h needs the pin macros and the register map from the chip headers,
  * and its own SPI_STD_MODE enum is commented out, so the mode comes from
@@ -154,15 +137,26 @@ static void jieli_spi_apply_requested_pins(TUYA_SPI_NUM_E port)
 #include "asm/gpio.h"
 #include "asm/WL82.h"
 #include "asm/hwi.h"
+#include "asm/clock.h"
 #define SPI_STD_MODE 1
+
+/* SDK macros emit const templates. Register stable RAM copies: spi_init keeps
+ * the pointer and spi_open reads its fields. Never write to the templates. */
+static struct spi_platform_data s_wl82_pd[3];
 
 SPI1_PLATFORM_DATA_BEGIN(s_spi1_pd)
     .clk    = 1000000,
     .mode   = SPI_STD_MODE,
+#if defined(JIELI_BOARD_SPI1_GROUP_A) == defined(JIELI_BOARD_SPI1_GROUP_B)
+#error "Select exactly one SPI1 pin group"
+#elif defined(JIELI_BOARD_SPI1_GROUP_A)
+    .port   = 'A',
+#else
     .port   = 'B',
-    .attr   = SPI_SCLK_L_UPH_SMPH | SPI_BIDIR_MODE,
+#endif
+    .attr   = SPI_SCLK_L_UPL_SMPH | SPI_BIDIR_MODE,
 SPI1_PLATFORM_DATA_END()
-#define JIELI_WL82_SPI1_BAUDRATE 1000000u
+
 
 /* SPI0 and SPI2 are the other two controllers WL82 exposes. WL82 has no
  * per-pin SPI mux: each controller carries a fixed group table in asm/spi.h and
@@ -173,56 +167,120 @@ SPI0_PLATFORM_DATA_BEGIN(s_spi0_pd)
     .clk    = 1000000,
     .mode   = SPI_STD_MODE,
     .port   = 'B',
-    .attr   = SPI_SCLK_L_UPH_SMPH | SPI_BIDIR_MODE,
+    .attr   = SPI_SCLK_L_UPL_SMPH | SPI_BIDIR_MODE,
 SPI0_PLATFORM_DATA_END()
-REGISTER_DEVICE(spi0_node) = { "spi0", &spi_dev_ops, (void *)&s_spi0_pd };
+REGISTER_DEVICE(spi0_node) = { "spi0", &spi_dev_ops, &s_wl82_pd[0] };
 
+#if !JIELI_SPI2_UNAVAILABLE
 SPI2_PLATFORM_DATA_BEGIN(s_spi2_pd)
     .clk    = 1000000,
     .mode   = SPI_STD_MODE,
+#if defined(JIELI_BOARD_SPI2_GROUP_A) == defined(JIELI_BOARD_SPI2_GROUP_C)
+#error "Select exactly one SPI2 pin group"
+#elif defined(JIELI_BOARD_SPI2_GROUP_A)
     .port   = 'A',
-    .attr   = SPI_SCLK_L_UPH_SMPH | SPI_BIDIR_MODE,
+#else
+    .port   = 'C',
+#endif
+    .attr   = SPI_SCLK_L_UPL_SMPH | SPI_BIDIR_MODE,
 SPI2_PLATFORM_DATA_END()
-REGISTER_DEVICE(spi2_node) = { "spi2", &spi_dev_ops, (void *)&s_spi2_pd };
+REGISTER_DEVICE(spi2_node) = { "spi2", &spi_dev_ops, &s_wl82_pd[2] };
+#endif
+REGISTER_DEVICE(spi1_node) = { "spi1", &spi_dev_ops, &s_wl82_pd[1] };
+
+static const struct spi_platform_data *const s_wl82_template[] = {
+    &s_spi0_pd, &s_spi1_pd,
+#if !JIELI_SPI2_UNAVAILABLE
+    &s_spi2_pd,
+#endif
+};
 #endif
 
-REGISTER_DEVICE(spi1_node) = { "spi1", &spi_dev_ops, (void *)&s_spi1_pd };
-
-/* WL82 registers SPI0/1/2 itself; WL83 only has SPI1. A port with no node still
- * stays in the table so a caller asking for it gets OPRT_NOT_SUPPORTED from
- * dev_open rather than a wrong bus. */
+/* Keep the logical port numbers stable even when the board owns SPI2. */
 #define TKL_SPI_PORT_MAX 3
 
 static void *s_spi_handles[TKL_SPI_PORT_MAX];
 static uint8_t s_spi_lsb_first[TKL_SPI_PORT_MAX];
+static uint8_t s_spi_close_pending[TKL_SPI_PORT_MAX];
+
+/* Never hold a spinlock across a blocking SDK call. One claim covers both
+ * phases of a transfer, including all software bit-reversal chunks. */
+DEFINE_SPINLOCK(s_spi_lock);
+static uint8_t s_spi_busy[TKL_SPI_PORT_MAX];
+
+static int spi_claim(unsigned port)
+{
+    int available;
+    spin_lock(&s_spi_lock);
+    available = !s_spi_busy[port];
+    if (available) s_spi_busy[port] = 1;
+    spin_unlock(&s_spi_lock);
+    return available;
+}
+
+static void spi_release(unsigned port)
+{
+    spin_lock(&s_spi_lock);
+    s_spi_busy[port] = 0;
+    spin_unlock(&s_spi_lock);
+}
+
+/* Do not lose a handle on an SDK close failure or transfer on a failed open. */
+static OPERATE_RET jieli_spi_close(TUYA_SPI_NUM_E port)
+{
+    if (s_spi_handles[port] != NULL && dev_close(s_spi_handles[port]) != 0) {
+        s_spi_close_pending[port] = 1u;
+        return OPRT_COM_ERROR;
+    }
+    s_spi_handles[port] = NULL;
+    s_spi_lsb_first[port] = 0u;
+    s_spi_close_pending[port] = 0u;
+    return OPRT_OK;
+}
 
 int jieli_spi_port_is_open(TUYA_SPI_NUM_E port)
 {
-    return ((uint32_t)port < TKL_SPI_PORT_MAX) && (s_spi_handles[port] != NULL);
+    if ((uint32_t)port >= TKL_SPI_PORT_MAX) return 0;
+    /* Pinmux must not release pins during dev_open or dev_close. */
+    spin_lock(&s_spi_lock);
+    int in_use = s_spi_busy[port] || s_spi_handles[port] != NULL;
+    spin_unlock(&s_spi_lock);
+    return in_use;
 }
 
 #if defined(JIELI_SELECTED_CHIP_WL82)
 static int8_t s_wl82_spi_pin_group[TKL_SPI_PORT_MAX] = {-1, -1, -1};
 
-OPERATE_RET jieli_wl82_spi_pinmux_select(uint32_t spi_port, uint32_t group)
+static OPERATE_RET spi_select_group(uint32_t spi_port, uint32_t group)
 {
-    if (spi_port >= TKL_SPI_PORT_MAX ||
+    if ((spi_port == 2u && JIELI_SPI2_UNAVAILABLE) || spi_port >= TKL_SPI_PORT_MAX ||
         (spi_port == 0u && group != 1u) ||
         (spi_port == 1u && group > 1u) ||
         (spi_port == 2u && group != 0u && group != 2u)) {
         return OPRT_NOT_SUPPORTED;
     }
+    if (s_spi_close_pending[spi_port]) return OPRT_COM_ERROR;
     if (s_wl82_spi_pin_group[spi_port] >= 0 && s_wl82_spi_pin_group[spi_port] != (int8_t)group) {
         /* Pinmux is configured one signal at a time. Do not let a later signal
          * silently move the whole peripheral away from the earlier one. */
         return OPRT_INVALID_PARM;
     }
-    if (s_spi_handles[spi_port] != NULL &&
-        dev_ioctl(s_spi_handles[spi_port], IOCTL_SPI_SET_PORT, group) != 0) {
-        return OPRT_COM_ERROR;
+    /* Pinmux holds its IRQ lock. A live port already has the selected
+     * group, so only init may issue IOCTL_SPI_SET_PORT. */
+    if (s_spi_handles[spi_port] != NULL) {
+        return s_wl82_spi_pin_group[spi_port] == (int8_t)group ? OPRT_OK : OPRT_RESOURCE_NOT_READY;
     }
     s_wl82_spi_pin_group[spi_port] = (int8_t)group;
     return OPRT_OK;
+}
+
+OPERATE_RET jieli_wl82_spi_pinmux_select(uint32_t port, uint32_t group)
+{
+    if (port >= TKL_SPI_PORT_MAX) return OPRT_NOT_SUPPORTED;
+    if (!spi_claim(port)) return OPRT_RESOURCE_NOT_READY;
+    OPERATE_RET rt = spi_select_group(port, group);
+    spi_release(port);
+    return rt;
 }
 #endif
 
@@ -246,9 +304,7 @@ static int jieli_spi_valid(TUYA_SPI_NUM_E port)
  * bit-order register, and its own LSB demo reverses the bits in software. Do
  * the same here so TUYA_SPI_ORDER_LSB2MSB means what it says.
  *
- * Chunked so nothing has to be allocated: the caller's buffer is walked in
- * fixed-size pieces and reversed in place (receive) or into a scratch buffer
- * (send). */
+ * Only LSB-first writes need a scratch buffer. Reverse reads in place. */
 #define JIELI_SPI_REVERSE_CHUNK 64u
 
 static uint8_t jieli_spi_reverse_byte(uint8_t value)
@@ -259,7 +315,7 @@ static uint8_t jieli_spi_reverse_byte(uint8_t value)
     return value;
 }
 
-static void jieli_spi_reverse_bits(uint8_t *from, uint8_t *to, uint32_t size)
+static void jieli_spi_reverse_bits(const uint8_t *from, uint8_t *to, uint32_t size)
 {
     uint32_t i;
 
@@ -268,78 +324,46 @@ static void jieli_spi_reverse_bits(uint8_t *from, uint8_t *to, uint32_t size)
     }
 }
 
+static OPERATE_RET spi_io_result(int ret, uint32_t size)
+{
+#if defined(JIELI_SELECTED_CHIP_WL82)
+    if (ret == 0) return OPRT_OK;
+#endif
+    return ret == (int)size ? OPRT_OK : OPRT_OS_ADAPTER_SPI_BUS_ERR;
+}
+
 static OPERATE_RET jieli_spi_write(void *handle, uint8_t *data, uint32_t size, int lsb_first)
 {
+    if (!lsb_first) return spi_io_result(dev_write(handle, data, size), size);
+
     uint8_t scratch[JIELI_SPI_REVERSE_CHUNK];
-    uint32_t offset = 0u;
-
-    while (offset < size) {
-        uint32_t chunk = size - offset;
-        uint8_t *out = data + offset;
-        int ret;
-
-        if (chunk > JIELI_SPI_REVERSE_CHUNK) {
-            chunk = JIELI_SPI_REVERSE_CHUNK;
-        }
-        if (lsb_first) {
-            jieli_spi_reverse_bits(out, scratch, chunk);
-            out = scratch;
-        }
-        ret = dev_write(handle, out, chunk);
-#if defined(JIELI_SELECTED_CHIP_WL83)
-        /* dev_write returns the accepted byte count on WL83. */
-        if (ret != (int)chunk) {
-            return OPRT_OS_ADAPTER_SPI_BUS_ERR;
-        }
-#else
-        /* The WL82 device layer returns 0 on success. */
-        if (ret != 0 && ret != (int)chunk) {
-            return OPRT_OS_ADAPTER_SPI_BUS_ERR;
-        }
-#endif
-        offset += chunk;
+    while (size) {
+        uint32_t chunk = size < sizeof(scratch) ? size : sizeof(scratch);
+        jieli_spi_reverse_bits(data, scratch, chunk);
+        OPERATE_RET rt = spi_io_result(dev_write(handle, scratch, chunk), chunk);
+        if (rt != OPRT_OK) return rt;
+        data += chunk;
+        size -= chunk;
     }
     return OPRT_OK;
 }
 
 static OPERATE_RET jieli_spi_read(void *handle, uint8_t *data, uint32_t size, int lsb_first)
 {
-    uint32_t offset = 0u;
-
-    while (offset < size) {
-        uint32_t chunk = size - offset;
-        uint8_t *in = data + offset;
-        int ret;
-
-        if (chunk > JIELI_SPI_REVERSE_CHUNK) {
-            chunk = JIELI_SPI_REVERSE_CHUNK;
-        }
-        ret = dev_read(handle, in, chunk);
-#if defined(JIELI_SELECTED_CHIP_WL83)
-        if (ret != (int)chunk) {
-            return OPRT_OS_ADAPTER_SPI_BUS_ERR;
-        }
-#else
-        if (ret != 0 && ret != (int)chunk) {
-            return OPRT_OS_ADAPTER_SPI_BUS_ERR;
-        }
-#endif
-        if (lsb_first) {
-            uint32_t i;
-
-            for (i = 0u; i < chunk; i++) {
-                in[i] = jieli_spi_reverse_byte(in[i]);
-            }
-        }
-        offset += chunk;
-    }
-    return OPRT_OK;
+    OPERATE_RET rt = spi_io_result(dev_read(handle, data, size), size);
+    if (rt == OPRT_OK && lsb_first) jieli_spi_reverse_bits(data, data, size);
+    return rt;
 }
 
-OPERATE_RET tkl_spi_init(TUYA_SPI_NUM_E port, const TUYA_SPI_BASE_CFG_T *cfg){
-    if (cfg == NULL || !jieli_spi_valid(port)) {
+static OPERATE_RET spi_open_port(TUYA_SPI_NUM_E port, const TUYA_SPI_BASE_CFG_T *cfg)
+{
+    if (cfg == NULL) {
         return OPRT_INVALID_PARM;
     }
+    if (port == TUYA_SPI_NUM_2 && JIELI_SPI2_UNAVAILABLE) {
+        return OPRT_NOT_SUPPORTED;
+    }
+    if (s_spi_close_pending[port]) return OPRT_COM_ERROR;
     if (cfg->freq_hz == 0u) {
         return OPRT_INVALID_PARM;
     }
@@ -351,26 +375,66 @@ OPERATE_RET tkl_spi_init(TUYA_SPI_NUM_E port, const TUYA_SPI_BASE_CFG_T *cfg){
         /* The vendor transfers are byte counts; there is no 16-bit frame. */
         return OPRT_NOT_SUPPORTED;
     }
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    {
+        uint32_t attr;
+        switch (cfg->mode) {
+        case TUYA_SPI_MODE0: attr = SPI_SCLK_L_UPL_SMPH; break;
+        case TUYA_SPI_MODE1: attr = SPI_SCLK_L_UPH_SMPL; break;
+        case TUYA_SPI_MODE2: attr = SPI_SCLK_H_UPH_SMPL; break;
+        case TUYA_SPI_MODE3: attr = SPI_SCLK_H_UPL_SMPH; break;
+        default: return OPRT_INVALID_PARM;
+        }
+        if (s_spi_handles[port] != NULL && s_spi_pd[port]->attr != attr) {
+            return OPRT_NOT_SUPPORTED;
+        }
+        s_spi_pd[port]->attr = attr;
+    }
+#else
     if (cfg->mode != TUYA_SPI_MODE0) {
-        /* CPOL/CPHA live in the const platform data and no ioctl changes them
-         * at runtime. SPI_SCLK_L_UPL_SMPH is clock-idle-low, sample on the
-         * first edge, which is mode 0. */
+        /* WL82 templates use idle low, update falling, sample rising. */
         return OPRT_NOT_SUPPORTED;
     }
+#endif
 #if defined(JIELI_SELECTED_CHIP_WL82)
-    if (cfg->freq_hz != JIELI_WL82_SPI1_BAUDRATE) {
-        /* WL82 has no baud-rate ioctl: the rate is fixed in the staged
-         * platform data, so a different request cannot be honoured. */
-        return OPRT_NOT_SUPPORTED;
+    /* The SDK divides clk_get("spi") by pd->clk with truncation and
+     * clamps the divider to [1,256]. Round the divider up first so the
+     * bus cannot run faster than the peripheral requested. */
+    int source = clk_get("spi");
+    if (source <= 0) return OPRT_COM_ERROR;
+    uint32_t divider = 1u + ((uint32_t)source - 1u) / cfg->freq_hz;
+    if (divider > 256u) return OPRT_NOT_SUPPORTED;
+    uint32_t rate = (uint32_t)source / divider;
+    if (!rate) return OPRT_NOT_SUPPORTED;
+    if (s_spi_handles[port] != NULL) {
+        /* A live device may have CS asserted. Require explicit deinit
+         * before changing a configuration latched by dev_open(). */
+        if (s_wl82_pd[port].clk != rate) return OPRT_RESOURCE_NOT_READY;
+    } else {
+        s_wl82_pd[port] = *s_wl82_template[port];
+        s_wl82_pd[port].clk = rate;
     }
 #endif
 
     if (s_spi_handles[port] == NULL) {
-#if defined(JIELI_SELECTED_CHIP_WL83)
+#if defined(JIELI_SELECTED_CHIP_WL82)
+        if (!jieli_wl82_spi_claim_default((unsigned)port)) return OPRT_NOT_SUPPORTED;
+#else
         jieli_spi_apply_requested_pins(port);
+        const spi_io_t *io = &s_spi_pd[port]->io;
+        if (io->clk_pin == io->do_pin || io->clk_pin == io->di_pin || io->do_pin == io->di_pin ||
+            jieli_pinmux_uart_busy(io->clk_pin) || jieli_pinmux_uart_busy(io->do_pin) ||
+            jieli_pinmux_uart_busy(io->di_pin) ||
+            jieli_media_pin_reserved(io->clk_pin) || jieli_media_pin_reserved(io->do_pin) ||
+            jieli_media_pin_reserved(io->di_pin)) {
+            return OPRT_INVALID_PARM;
+        }
 #endif
         s_spi_handles[port] = dev_open((char *)jieli_spi_device_name(port), NULL);
         if (s_spi_handles[port] == NULL) {
+#if defined(JIELI_SELECTED_CHIP_WL82)
+            jieli_wl82_spi_finish_open(port, 0, 0);
+#endif
             return OPRT_NOT_SUPPORTED;
         }
 #if defined(JIELI_SELECTED_CHIP_WL82)
@@ -380,16 +444,16 @@ OPERATE_RET tkl_spi_init(TUYA_SPI_NUM_E port, const TUYA_SPI_BASE_CFG_T *cfg){
         if (s_wl82_spi_pin_group[port] >= 0 &&
             dev_ioctl(s_spi_handles[port], IOCTL_SPI_SET_PORT,
                       (u32)s_wl82_spi_pin_group[port]) != 0) {
-            dev_close(s_spi_handles[port]);
-            s_spi_handles[port] = NULL;
+            if (jieli_spi_close(port) == OPRT_OK) jieli_wl82_spi_finish_open(port, 0, 0);
             return OPRT_OS_ADAPTER_SPI_INIT_FAILED;
         }
+        if (s_wl82_spi_pin_group[port] < 0) s_wl82_spi_pin_group[port] = s_wl82_pd[port].port - 'A';
+        jieli_wl82_spi_finish_open(port, 1, 0);
 #endif
     }
 #if defined(JIELI_SELECTED_CHIP_WL83)
     if (dev_ioctl(s_spi_handles[port], IOCTL_SPI_SET_BAUDRATE, cfg->freq_hz) < 0) {
-        dev_close(s_spi_handles[port]);
-        s_spi_handles[port] = NULL;
+        (void)jieli_spi_close(port);
         return OPRT_OS_ADAPTER_SPI_INIT_FAILED;
     }
 #endif
@@ -397,110 +461,83 @@ OPERATE_RET tkl_spi_init(TUYA_SPI_NUM_E port, const TUYA_SPI_BASE_CFG_T *cfg){
     return OPRT_OK;
 }
 
+OPERATE_RET tkl_spi_init(TUYA_SPI_NUM_E port, const TUYA_SPI_BASE_CFG_T *cfg)
+{
+    if (!jieli_spi_valid(port)) return OPRT_INVALID_PARM;
+    if (!spi_claim(port)) return OPRT_RESOURCE_NOT_READY;
+    OPERATE_RET rt = spi_open_port(port, cfg);
+    spi_release(port);
+    return rt;
+}
+
 OPERATE_RET tkl_spi_deinit(TUYA_SPI_NUM_E port)
 {
-    if (!jieli_spi_valid(port)) {
-        return OPRT_INVALID_PARM;
-    }
+    if (!jieli_spi_valid(port)) return OPRT_INVALID_PARM;
+    if (!spi_claim(port)) return OPRT_RESOURCE_NOT_READY;
     if (s_spi_handles[port] == NULL) {
+        spi_release(port);
         return OPRT_OK;
     }
-    dev_close(s_spi_handles[port]);
-    s_spi_handles[port] = NULL;
-    s_spi_lsb_first[port] = 0u;
-    return OPRT_OK;
+    OPERATE_RET rt = jieli_spi_close(port);
+#if defined(JIELI_SELECTED_CHIP_WL82)
+    if (rt == OPRT_OK) {
+        s_wl82_spi_pin_group[port] = -1;
+        jieli_wl82_spi_finish_open(port, 0, 1);
+    }
+#endif
+    spi_release(port);
+    return rt;
+}
+
+static OPERATE_RET spi_exchange(TUYA_SPI_NUM_E port, void *tx, uint32_t tx_len, void *rx, uint32_t rx_len)
+{
+    void *handle = s_spi_handles[port];
+    int lsb = s_spi_lsb_first[port];
+    if (!handle || s_spi_close_pending[port]) return OPRT_INVALID_PARM;
+
+#if defined(JIELI_SELECTED_CHIP_WL83)
+    if (tx && rx && tx_len == rx_len && !lsb) {
+        spi_fdx_data_t fdx = {0};
+        fdx.send_buf = (u8 *)tx;
+        fdx.recv_buf = (u8 *)rx;
+        fdx.len = tx_len;
+        int ret = dev_ioctl(handle, IOCTL_SPI_FDX_TR_DATA, (u32)(uintptr_t)&fdx);
+        return ret < 0 ? OPRT_OS_ADAPTER_SPI_BUS_ERR : OPRT_OK;
+    }
+#endif
+    /* WL82 and software LSB-first transfers are half duplex. */
+    if (tx) {
+        OPERATE_RET rt = jieli_spi_write(handle, tx, tx_len, lsb);
+        if (rt != OPRT_OK) return rt;
+    }
+    return rx ? jieli_spi_read(handle, rx, rx_len, lsb) : OPRT_OK;
+}
+
+OPERATE_RET tkl_spi_transfer_with_length(TUYA_SPI_NUM_E port, void *tx, uint32_t tx_len, void *rx, uint32_t rx_len)
+{
+    if (!jieli_spi_valid(port) || (!tx && !rx) ||
+        (tx && (!tx_len || tx_len > SPI_MAX_SIZE)) || (rx && (!rx_len || rx_len > SPI_MAX_SIZE))) {
+        return OPRT_INVALID_PARM;
+    }
+    if (!spi_claim(port)) return OPRT_RESOURCE_NOT_READY;
+    OPERATE_RET rt = spi_exchange(port, tx, tx_len, rx, rx_len);
+    spi_release(port);
+    return rt;
 }
 
 OPERATE_RET tkl_spi_send(TUYA_SPI_NUM_E port, void *data, uint32_t size)
 {
-    if (!jieli_spi_valid(port) || s_spi_handles[port] == NULL || data == NULL || size == 0u) {
-        return OPRT_INVALID_PARM;
-    }
-    if (size > SPI_MAX_SIZE) {
-        return OPRT_INVALID_PARM;
-    }
-    return jieli_spi_write(s_spi_handles[port], (uint8_t *)data, size, s_spi_lsb_first[port]);
+    return tkl_spi_transfer_with_length(port, data, size, NULL, 0);
 }
 
 OPERATE_RET tkl_spi_recv(TUYA_SPI_NUM_E port, void *data, uint32_t size)
 {
-    if (!jieli_spi_valid(port) || s_spi_handles[port] == NULL || data == NULL || size == 0u) {
-        return OPRT_INVALID_PARM;
-    }
-    if (size > SPI_MAX_SIZE) {
-        return OPRT_INVALID_PARM;
-    }
-    return jieli_spi_read(s_spi_handles[port], (uint8_t *)data, size, s_spi_lsb_first[port]);
+    return tkl_spi_transfer_with_length(port, NULL, 0, data, size);
 }
 
-OPERATE_RET tkl_spi_transfer(TUYA_SPI_NUM_E port, void *send_buf, void *receive_buf, uint32_t length)
+OPERATE_RET tkl_spi_transfer(TUYA_SPI_NUM_E port, void *tx, void *rx, uint32_t length)
 {
-    if (length == 0u || length > SPI_MAX_SIZE) {
-        return OPRT_INVALID_PARM;
-    }
-    /* Full duplex is a separate vendor path (IOCTL_SPI_FDX_TR_DATA, defined on
-     * WL83 only). It is used when both buffers are given; otherwise this falls
-     * back to half duplex. The vendor path is MSB-first, so LSB-order callers
-     * take the half-duplex path. */
-#if defined(JIELI_SELECTED_CHIP_WL83)
-    if (send_buf != NULL && receive_buf != NULL) {
-        spi_fdx_data_t fdx;
-        int ret;
-
-        if (!jieli_spi_valid(port) || s_spi_handles[port] == NULL) {
-            return OPRT_INVALID_PARM;
-        }
-        if (s_spi_lsb_first[port]) {
-            OPERATE_RET rt = tkl_spi_send(port, send_buf, length);
-            if (rt != OPRT_OK) {
-                return rt;
-            }
-            return tkl_spi_recv(port, receive_buf, length);
-        }
-        fdx.send_buf = (u8 *)send_buf;
-        fdx.recv_buf = (u8 *)receive_buf;
-        fdx.len = length;
-        fdx.callback = NULL;
-        ret = dev_ioctl(s_spi_handles[port], IOCTL_SPI_FDX_TR_DATA, (u32)(uintptr_t)&fdx);
-        return ret < 0 ? OPRT_OS_ADAPTER_SPI_BUS_ERR : OPRT_OK;
-    }
-#endif
-    if (send_buf != NULL) {
-        OPERATE_RET rt = tkl_spi_send(port, send_buf, length);
-        if (rt != OPRT_OK || receive_buf == NULL) {
-            return rt;
-        }
-    }
-    if (receive_buf != NULL) {
-        return tkl_spi_recv(port, receive_buf, length);
-    }
-    return OPRT_INVALID_PARM;
-}
-
-OPERATE_RET tkl_spi_transfer_with_length(TUYA_SPI_NUM_E port, void *send_buf, uint32_t send_len, void *receive_buf,
-                                         uint32_t receive_len)
-{
-    if (send_buf != NULL && receive_buf != NULL &&
-        (send_len != receive_len || send_len == 0u)) {
-        /* Full duplex requires equal lengths; unequal halves must be issued
-         * as separate operations so the chip never clocks more bits than it
-         * has data for. */
-        OPERATE_RET rt = tkl_spi_send(port, send_buf, send_len);
-        if (rt != OPRT_OK) {
-            return rt;
-        }
-        return tkl_spi_recv(port, receive_buf, receive_len);
-    }
-    if (send_buf == NULL && receive_buf == NULL) {
-        return OPRT_INVALID_PARM;
-    }
-    if (send_buf != NULL && receive_buf != NULL) {
-        return tkl_spi_transfer(port, send_buf, receive_buf, send_len);
-    }
-    if (send_buf != NULL) {
-        return tkl_spi_send(port, send_buf, send_len);
-    }
-    return tkl_spi_recv(port, receive_buf, receive_len);
+    return tkl_spi_transfer_with_length(port, tx, length, rx, length);
 }
 
 OPERATE_RET tkl_spi_abort_transfer(TUYA_SPI_NUM_E port)
